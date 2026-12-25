@@ -1,0 +1,55 @@
+namespace macsweep.rules
+
+const H: str = "/Users/me"
+
+test "system, essential and secret paths are refused" {
+    for p in ["/", "", "relative/x", "/System/Library/x", "/usr/bin/true", "/bin", "/Users", "/Users/me", "/Users/me/Library", "/Users/me/Documents",
+              "/Users/me/Library/Keychains/login.keychain-db", "/Users/me/.ssh/id_ed25519", "/Applications", "/Library", "/opt/homebrew", "/usr/local",
+              "/Applications/Xcode.app/Contents/x", "/Users/me/code/.git/objects/pack/a.pack", "/Users/me/Downloads/../Documents", "/System/Volumes/Data", "/System/Volumes/Data/Users/me"] {
+        assert !protection(p, H).is_empty()
+    }
+}
+
+test "ordinary files, caches and whole apps may go" {
+    for p in ["/Users/me/Downloads/a.dmg", "/Users/me/Library/Caches/com.x", "/Applications/Foo.app", "/usr/local/lib/x", "/opt/homebrew/Cellar/x",
+              "/System/Volumes/Data/Users/me/x.zip", "/Users/me/workspace/a/node_modules"] {
+        assert protection(p, H) == ""
+    }
+}
+
+test "a build folder needs its marker beside it" {
+    assert is_build_dir("target", ["src", "Cargo.toml"])
+    assert !is_build_dir("target", ["src", "notes.md"])
+    assert is_build_dir("build", ["build.gradle.kts"])
+    assert !is_build_dir("build", ["Makefile"])
+    assert !is_build_dir("src", ["Cargo.toml"])
+}
+
+test "bundled dependencies are never called build output" {
+    assert may_hold_projects("/Users/me/workspace/app", H)
+    assert may_hold_projects("/System/Volumes/Data/Users/me/app", H)
+    for d in ["/Applications/Foo.app/Contents/Resources", "/Users/me/.vscode/extensions/x", "/Users/me/.nvm/versions/node/v22/lib", "/Users/me/Library/Application Support/x",
+              "/Users/me/Desktop/Foo.app/Contents", "/opt/homebrew/lib", "/Users/you/app"] {
+        assert !may_hold_projects(d, H)
+    }
+}
+
+test "parts of repositories, apps and libraries are never twins" {
+    assert may_have_twins("/Users/me/Movies/a.mp4", H)
+    for p in ["/Users/me/code/.git/objects/pack/a.pack", "/Users/me/.android/avd/x.img", "/Users/me/Pictures/Photos Library.photoslibrary/originals/a.heic",
+              "/Users/me/Library/x", "/opt/x", "/Users/me/x.app/Contents/a", "/Users/you/a.mp4"] {
+        assert !may_have_twins(p, H)
+    }
+}
+
+test "names, parents and kinds" {
+    assert leaf("/a/b.txt") == "b.txt"
+    assert parent("/a/b.txt") == "/a"
+    assert parent("/a") == "/"
+    assert ext("Movie.MP4") == "mp4"
+    assert ext(".zshrc") == ""
+    assert kind_of("x.gguf") == "model"
+    assert kind_of("noext") == "file"
+    assert normalize("/System/Volumes/Data/Users/me") == "/Users/me"
+    assert normalize("/System/Volumes/Database") == "/System/Volumes/Database"
+}

@@ -1,0 +1,86 @@
+/// `macsweep` opens the window. `macsweep scan|junk|twins|apps|find|sweep|back` runs one engine
+/// job, reports progress as lines on stdout and leaves its result in the data folder. The window
+/// starts these as child processes, so a crash or a cancel never takes it down.
+namespace macsweep
+
+priv fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} } }
+priv fn step(done: u64, total: u64, what: str) needs { std.sys.Stdio } { say("P\t${done}\t${total}\t${macsweep.tree.escape(what)}") }
+priv fn finish(ok: bool, summary: str) -> u8 needs { std.sys.Stdio } {
+    if ok { say("OK\t${summary}"); 0u8 } else { say("E\tCould not save the result"); 1u8 }
+}
+
+priv fn last_tree(home: str) -> macsweep.tree.Tree needs { std.sys.Fs } { macsweep.tree.parse(macsweep.store.read(macsweep.store.file(home, "tree.tsv"))) }
+
+const HELP: str = "macsweep                 open the window
+macsweep scan [folder]   measure a folder (default: the whole disk)
+macsweep junk            find caches, build folders and other leftovers
+macsweep twins           find duplicate files in the last scan
+macsweep apps            list apps and the files they leave behind
+macsweep find <name>     search by name
+macsweep sweep <file>    move the paths listed in a file (one per line) to the Trash
+macsweep back <trashed> <original>   put one item back
+Results are saved in ~/Library/Application Support/MacSweep Blood."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, macsweep.native.Mac, ui.WindowHost } {
+        let args = std.os.args()
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { say("E\tHOME is not set"); return 1u8 }
+        // `--headless-render` is the UI library's own switch for drawing into a PNG.
+        if args.len() == 0 || args[0] == "--headless-render" {
+            let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "/Applications/MacSweep Blood.app/Contents/MacOS/macsweep" }
+            return macsweep.app.run(home, me)
+        }
+        let cmd = args[0].clone()
+        let full = macsweep.native.Mac.full_disk_access() == 1u32
+        if cmd == "scan" && args.len() <= 2 {
+            let root = if args.len() == 2 { args[1].clone() } else { macsweep.rules.DATA_VOLUME }
+            while root.len() > 1 && root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+            let t = macsweep.scan.run(root, home, |p, at| say("P\t${p.files}\t${p.bytes}\t${macsweep.tree.escape(macsweep.rules.normalize(at))}"))
+            if t.is_empty() { say("E\tCannot read ${args[1]}"); return 1u8 }
+            macsweep.trends.remember(home, t)
+            return finish(macsweep.store.save(home, "tree.tsv", t.write().view_of()), "${t.nodes[0].count} files, ${macsweep.text.bytes(t.nodes[0].size)}, ${t.ms} ms, ${t.denied} folders locked")
+        }
+        if cmd == "junk" && args.len() == 1 {
+            let c = macsweep.junk.run(home, full, last_tree(home), |what| step(0, 0, what))
+            let n: u64 = 0
+            for x in c { n += x.total() }
+            return finish(macsweep.store.save(home, "junk.tsv", macsweep.junk.write(c.view_of()).view_of()), macsweep.text.bytes(n))
+        }
+        if cmd == "twins" && args.len() == 1 {
+            let t = last_tree(home)
+            if t.is_empty() { say("E\tScan first"); return 1u8 }
+            let g = macsweep.twins.run(t, home, |what, d, n| step(d, n, what))
+            let n: u64 = 0
+            for x in g { n += x.savings() }
+            return finish(macsweep.store.save(home, "twins.tsv", macsweep.twins.write(g.view_of()).view_of()), "${g.len()} groups, ${macsweep.text.bytes(n)}")
+        }
+        if cmd == "apps" && args.len() == 1 {
+            let a = macsweep.apps.run(home, full, |d, n, what| step(d, n, what))
+            return finish(macsweep.store.save(home, "apps.tsv", macsweep.apps.write(a.view_of()).view_of()), "${a.len()} apps")
+        }
+        if cmd == "find" && args.len() == 2 {
+            let h = macsweep.find.run(args[1], home)
+            return finish(macsweep.store.save(home, "find.tsv", macsweep.find.write(h.view_of()).view_of()), "${h.len()} found")
+        }
+        if cmd == "sweep" && args.len() == 2 {
+            let paths: Vec<str> = [macsweep.tree.unescape(l) for l in macsweep.store.read(args[1]).lines() if !l.is_empty()]
+            macsweep.native.Mac.outlive_reader()
+            // Each item goes into the log as soon as it moves, so a crash can't lose track of any.
+            let logged = true
+            let done = macsweep.sweep.run(paths.view_of(), home, |d, n, what| step(d, n, what), |move e| { let one: Vec<macsweep.sweep.Entry> = [move e]; if !macsweep.sweep.remember(home, one.view_of()) { logged = false } })
+            return finish(macsweep.store.save(home, "sweep.tsv", macsweep.sweep.write(done.view_of()).view_of()) && logged, "${done.len()} items")
+        }
+        if cmd == "back" && args.len() == 3 {
+            macsweep.native.Mac.outlive_reader()
+            let e = macsweep.sweep.put_back(args[1], args[2], home)
+            let news: Vec<macsweep.sweep.Entry> = [move e]
+            let ok = news[0].what == "R"
+            let logged = macsweep.sweep.remember(home, news.view_of())
+            if !ok { say("E\t${news[0].note}"); return 1u8 }
+            return finish(logged && macsweep.store.save(home, "sweep.tsv", macsweep.sweep.write(news.view_of()).view_of()), "put back")
+        }
+        say(HELP)
+        if cmd == "help" { 0u8 } else { 2u8 }
+    }
+}

@@ -1,0 +1,114 @@
+/// Well-known places that fill up by themselves.
+namespace macsweep.junk
+
+pub struct Item { pub path: str, pub name: str, pub size: u64, pub picked: bool = false }
+pub struct Category {
+    pub id: str
+    pub title: str
+    pub detail: str
+    /// Tools rebuild it without being asked.
+    pub safe: bool
+    /// Already in the Trash: it can only be deleted for good.
+    pub permanent: bool
+    pub items: Vec<Item> = []
+    pub open: bool = false
+}
+
+pub fn Category.total(c: Category) -> u64 {
+    let n: u64 = 0
+    for i in c.items { n += i.size }
+    n
+}
+
+priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } { ["${dir}/${n}" for n in macsweep.store.names(dir)] }
+
+priv fn gather(id: str, title: str, detail: str, safe: bool, move paths: Vec<str>, home: str) -> Category needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock } {
+    let c = Category { id: id.clone(), title: title.clone(), detail: detail.clone(), safe, permanent: id == "trash" }
+    for p in paths {
+        let size = macsweep.store.size_of(p, home)
+        if size > 0 { c.items.push(Item { path: p.clone(), name: macsweep.rules.leaf(p), size }) }
+    }
+    c.items.sort_by(|a, b| b.size.cmp(a.size))
+    c
+}
+
+/// Build folders the last scan found that are still there.
+pub fn builds(t: macsweep.tree.Tree) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].tag == .Build && t.alive(i.to_u32()) {
+            let path = macsweep.rules.normalize(t.path(i.to_u32()))
+            out.push(Item { name: "${macsweep.rules.leaf(macsweep.rules.parent(path))}/${macsweep.rules.leaf(path)}", path, size: t.nodes[i].size })
+        }
+    }
+    out.sort_by(|a, b| b.size.cmp(a.size))
+    out
+}
+
+pub fn run(home: str, full_access: bool, last: macsweep.tree.Tree, on: |str| -> ()) -> Vec<Category> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<Category> = []
+    on("build folders")
+    let b = Category { id: "builds", title: "Project build folders", detail: "node_modules, target, build, .gradle, .blood and the like, from your last scan. The next build makes them again.", safe: true, permanent: false }
+    for i in builds(last) { if macsweep.store.exists(i.path) { b.items.push(Item { path: i.path.clone(), name: i.name.clone(), size: i.size }) } }
+    out.push(move b)
+    on("package caches")
+    let caches: Vec<str> = []
+    for c in ["/.gradle/caches", "/.npm/_cacache", "/.cargo/registry", "/.bun/install/cache", "/.yarn/berry/cache", "/Library/pnpm/store", "/go/pkg/mod", "/.cocoapods/repos", "/.cache"] {
+        if macsweep.store.exists("${home}${c}") { caches.push("${home}${c}") }
+    }
+    let pk = gather("packages", "Package manager caches", "Gradle, npm, Cargo, Bun, Go and others. They download again when needed.", true, move caches, home)
+    for i in mut pk.items { i.name = i.path[home.len() + 1..i.path.len()].clone() }
+    out.push(move pk)
+    // Other apps' data is behind its own macOS prompt, so leave it alone without Full Disk Access.
+    if full_access {
+        on("app caches")
+        out.push(gather("caches", "App caches", "Apps rebuild these. Quit an app before you clear its cache.", true, children("${home}/Library/Caches"), home))
+        on("logs")
+        out.push(gather("logs", "Logs", "Diagnostic logs written by apps and macOS.", true, children("${home}/Library/Logs"), home))
+    }
+    on("Xcode")
+    out.push(gather("derived", "Xcode build data", "Build products and indexes. Xcode makes them again.", true, children("${home}/Library/Developer/Xcode/DerivedData"), home))
+    let support: Vec<str> = []
+    for os in ["iOS", "watchOS", "tvOS", "visionOS", "macOS"] { for p in children("${home}/Library/Developer/Xcode/${os} DeviceSupport") { support.push(p.clone()) } }
+    out.push(gather("support", "Device support files", "Debug symbols for devices once connected to Xcode.", true, move support, home))
+    on("Android emulators")
+    let avds: Vec<str> = [p.clone() for p in children("${home}/.android/avd") if p.ends_with(".avd")]
+    out.push(gather("avd", "Android emulators", "Virtual phones with everything installed on them. Keep the ones you still use.", false, move avds, home))
+    let images: Vec<str> = []
+    for p in children("${home}/Library/Android/sdk/system-images") { images.push(p.clone()) }
+    for p in children("${home}/Library/Android/sdk/ndk") { images.push(p.clone()) }
+    out.push(gather("sdk", "Android system images and NDKs", "Old versions add up. The SDK manager can download them again.", false, move images, home))
+    out.push(gather("archives", "Xcode archives", "Old app builds. Keep any you may need to read crash reports.", false, children("${home}/Library/Developer/Xcode/Archives"), home))
+    on("downloads")
+    let dmg: Vec<str> = [p.clone() for p in children("${home}/Downloads") if " dmg pkg mpkg xip iso ".contains(" ${macsweep.rules.ext(p)} ") && !macsweep.rules.ext(p).is_empty()]
+    out.push(gather("installers", "Installers in Downloads", "Disk images and packages you probably installed already.", false, move dmg, home))
+    if full_access { out.push(gather("backups", "iPhone and iPad backups", "Local device backups made by Finder.", false, children("${home}/Library/Application Support/MobileSync/Backup"), home)) }
+    on("Trash")
+    out.push(gather("trash", "Trash", "Already deleted. Emptying it is what frees the space.", false, children("${home}/.Trash"), home))
+    let kept: Vec<Category> = []
+    for c in move out { if c.items.len() > 0 { kept.push(move c) } }
+    kept
+}
+
+pub fn write(cats: [Category]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for c in cats {
+        b.push_str("C\t${c.id}\t${c.title}\t${c.detail}\t${c.safe}\t${c.permanent}\n")
+        for i in c.items { b.push_str("I\t${i.size}\t${macsweep.tree.escape(i.path)}\t${macsweep.tree.escape(i.name)}\n") }
+    }
+    b
+}
+
+pub fn parse(text: str) -> Vec<Category> {
+    let out: Vec<Category> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 6 && f[0] == "C" {
+            out.push(Category { id: f[1].clone(), title: f[2].clone(), detail: f[3].clone(), safe: f[4] == "true", permanent: f[5] == "true" })
+        } else if f.len() == 4 && f[0] == "I" && out.len() > 0 {
+            let last = out.len() - 1
+            out[last].items.push(Item { size: std.num.parse_u64(f[1]) ?? 0, path: macsweep.tree.unescape(f[2]), name: macsweep.tree.unescape(f[3]) })
+        }
+    }
+    out
+}

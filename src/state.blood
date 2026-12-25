@@ -1,0 +1,501 @@
+/// Everything the window knows, and how each message changes it. No drawing and no system calls:
+/// work that touches the Mac is queued in `jobs` or `asks` and done by the event loop.
+namespace macsweep.state
+
+pub const ROW: f32 = 36.0
+pub const TOP: f32 = 88.0
+pub const FOOT: f32 = 52.0
+pub const PAGES: [str; 8] = ["Map", "Files", "Twins", "Junk", "Apps", "Search", "Trends", "Log"]
+
+pub enum Msg {
+    Page(u64), Open(u32), Up, Tick, Resized(ui.WindowInfo), Wheel(f32)
+    Pick(u64), Fold(u64), Cursor(u64), Move(i64), PickHere, OpenHere
+    PickPath(str), Drop(str), ClearBasket
+    Kind(u64), Age(u64), Typed(str), Search, Scan, Look, Reveal, Access
+    Basket, Close, Sweep, PutBack(u64), PutAllBack, Cancel
+    Palette, PaletteTyped(str), PaletteMove(i64), PaletteGo(u64), PaletteEnter, Dismiss
+}
+
+@derive(Copy, Eq) pub enum What { Head, Item }
+
+/// One line of a list page.
+pub struct Row {
+    pub what: What
+    pub path: str
+    pub name: str
+    pub detail: str
+    pub size: u64
+    /// Its category, group, app or log line.
+    pub owner: u64
+    pub open: bool = false
+    /// Trends: it shrank. Log: it can't be put back.
+    pub dim: bool = false
+    pub note: str = ""
+}
+
+/// Something for the event loop to do.
+pub enum Ask { Reveal(str), Look(str), Settings }
+
+pub struct State {
+    pub home: str = ""
+    pub now: i64 = 0
+    pub full: bool = false
+    pub total: u64 = 0
+    pub free: u64 = 0
+    pub w: f32 = 1240.0
+    pub h: f32 = 820.0
+    pub page: u64 = 0
+    pub tree: macsweep.tree.Tree = macsweep.tree.Tree {}
+    pub at: u32 = 0u32
+    pub junk: Vec<macsweep.junk.Category> = []
+    pub twins: Vec<macsweep.twins.Group> = []
+    pub apps: Vec<macsweep.apps.App> = []
+    pub hits: Vec<macsweep.find.Hit> = []
+    pub changes: Vec<macsweep.trends.Change> = []
+    pub since: i64 = 0
+    pub log: Vec<macsweep.sweep.Entry> = []
+    pub rows: Vec<Row> = []
+    pub scroll: f32 = 0.0
+    pub cursor: u64 = 0
+    pub kind: u64 = 0
+    pub age: u64 = 0
+    pub query: str = ""
+    pub searched: str = ""
+    /// Path to size of everything chosen, in the order it was chosen.
+    pub basket: Map<str, u64> = Map.new()
+    pub order: Vec<str> = []
+    pub sheet: bool = false
+    pub palette: bool = false
+    pub ptext: str = ""
+    pub pat: u64 = 0
+    pub notice: str = ""
+    pub notice_undo: bool = false
+    /// Trash places of the last sweep, for "put it back".
+    pub undo: Vec<(str, str)> = []
+    pub jobs: Vec<Vec<str>> = []
+    pub asks: Vec<Ask> = []
+    pub busy: str = ""
+    pub step: str = ""
+    pub done: u64 = 0
+    pub goal: u64 = 0
+    pub cancel: bool = false
+    pub tick: u64 = 0
+    pub ran: Set<str> = Set.new()
+    pub moon: ui.ImageId = ui.ImageId.none()
+    pub grain: ui.ImageId = ui.ImageId.none()
+    pub hatch: ui.ImageId = ui.ImageId.none()
+}
+
+pub const KINDS: [str; 9] = ["all", "video", "audio", "image", "archive", "disk image", "document", "model", "developer"]
+pub const AGES: [str; 4] = ["any age", "30 days+", "6 months+", "1 year+"]
+const AGE_DAYS: [i64; 4] = [0, 30, 182, 365]
+
+pub fn State.typing(s: State) -> bool { s.palette || s.page == 5 }
+pub fn State.picked(s: State, path: str) -> bool { s.basket.contains(path) }
+
+pub fn State.basket_size(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.order { n += s.basket.lookup(p) ?? 0 }
+    n
+}
+
+/// How many list rows fit.
+pub fn State.list_h(s: State) -> f32 {
+    let h = s.h - TOP - FOOT - (if s.page == 5 { 61.0 } else { 43.0 })
+    if h < ROW { ROW } else { h }
+}
+
+pub fn State.can_go(s: State, path: str) -> bool {
+    macsweep.sweep.may_delete(path, s.home) || macsweep.rules.protection(path, s.home).is_empty()
+}
+
+fn add(mut s: State, path: str, size: u64) -> bool {
+    if s.basket.contains(path) { return true }
+    if !s.can_go(path) {
+        s.notice = "${macsweep.rules.leaf(path)} stays: ${macsweep.text.lower_first(macsweep.rules.protection(path, s.home))}."
+        s.notice_undo = false
+        return false
+    }
+    // A folder replaces anything already chosen inside it, and covers anything chosen later.
+    for q in s.order {
+        if macsweep.rules.within(path, q) {
+            s.notice = "Already covered by ${macsweep.rules.leaf(q)}."
+            s.notice_undo = false
+            return false
+        }
+    }
+    let inside: Vec<str> = [q.clone() for q in s.order if macsweep.rules.within(q, path)]
+    for q in inside { drop(mut s, q) }
+    s.basket.insert(path.clone(), size)
+    s.order.push(path.clone())
+    true
+}
+
+fn drop(mut s: State, path: str) {
+    let _ = s.basket.remove(path)
+    let rest: Vec<str> = [q.clone() for q in s.order if q != path]
+    s.order = move rest
+}
+
+fn toggle(mut s: State, path: str, size: u64) {
+    if s.basket.contains(path) { drop(mut s, path) } else { let _ = add(mut s, path, size) }
+}
+
+/// Paths and sizes a heading stands for. Twins keep their oldest copy.
+pub fn State.members(s: State, owner: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if s.page == 2 && owner < s.twins.len() {
+        let g = s.twins[owner]
+        for i in 1..g.copies.len() { out.push((g.copies[i].path.clone(), g.size)) }
+    } else if s.page == 3 && owner < s.junk.len() {
+        for i in s.junk[owner].items { out.push((i.path.clone(), i.size)) }
+    } else if s.page == 4 && owner < s.apps.len() {
+        let a = s.apps[owner]
+        out.push((a.path.clone(), a.size))
+        for p in a.parts { out.push((p.path.clone(), p.size)) }
+    }
+    out
+}
+
+/// 0 none, 1 some, 2 all of a heading's members are chosen.
+pub fn State.head_mark(s: State, owner: u64) -> u64 {
+    let m = s.members(owner)
+    let n: u64 = 0
+    for (p, _) in m { if s.basket.contains(p) { n += 1 } }
+    if n == 0 { 0 } else if n < m.len() { 1 } else { 2 }
+}
+
+/// Would choosing this path leave no copy of its contents?
+fn last_copy(s: State, owner: u64, path: str) -> bool {
+    if s.page != 2 || owner >= s.twins.len() { return false }
+    for c in s.twins[owner].copies { if c.path != path && !s.covered(c.path) { return false } }
+    true
+}
+
+/// Chosen itself, or inside something chosen.
+pub fn State.covered(s: State, path: str) -> bool {
+    for q in s.order { if macsweep.rules.within(path, q) { return true } }
+    false
+}
+
+/// Duplicate groups that would lose every copy, counting folders chosen on other pages.
+pub fn State.lost_copies(s: State) -> u64 {
+    if s.order.len() == 0 { return 0 }
+    let n: u64 = 0
+    for g in s.twins {
+        let all = true
+        for c in g.copies { if !s.covered(c.path) { all = false; break } }
+        if all { n += 1 }
+    }
+    n
+}
+
+fn pick(mut s: State, ix: u64) {
+    if ix >= s.rows.len() || s.page >= 6 { return }
+    s.notice = ""
+    let (what, path, size, owner) = (s.rows[ix].what, s.rows[ix].path.clone(), s.rows[ix].size, s.rows[ix].owner)
+    if what == .Head {
+        let all = s.head_mark(owner) == 2
+        if !all && s.page == 4 && s.apps[owner].running {
+            s.notice = "Quit ${s.apps[owner].name} first."
+            s.notice_undo = false
+            return
+        }
+        let m = s.members(owner)
+        for (p, n) in m { if all { drop(mut s, p) } else if !last_copy(s, owner, p) { let _ = add(mut s, p, n) } }
+        return
+    }
+    if !s.basket.contains(path) && last_copy(s, owner, path) {
+        s.notice = "That's the last copy. Leave one behind."
+        s.notice_undo = false
+        return
+    }
+    toggle(mut s, path, size)
+}
+
+fn short(s: State, path: str) -> str {
+    if macsweep.rules.within(path, s.home) && path != s.home { "~${path[s.home.len()..path.len()]}" } else { path.clone() }
+}
+
+fn item(s: State, path: str, size: u64, owner: u64, note: str) -> Row {
+    Row { what: .Item, path: path.clone(), name: macsweep.rules.leaf(path), detail: short(s, macsweep.rules.parent(path)), size, owner, note: note.clone() }
+}
+
+/// Builds the lines of the current page.
+pub fn State.refresh(mut s: State) {
+    let out: Vec<Row> = []
+    if s.page == 1 {
+        let oldest = s.now - AGE_DAYS[s.age] * 86400
+        let ids: Vec<u32> = []
+        for i in 0..s.tree.nodes.len() {
+            let n = s.tree.nodes[i]
+            if n.kind != .File || n.gone || n.size < 10000000 { continue }
+            if s.age > 0 && n.mtime > oldest { continue }
+            if s.kind > 0 && macsweep.rules.kind_of(n.name) != KINDS[s.kind] { continue }
+            ids.push(i.to_u32())
+        }
+        ids.sort_by(|a, b| s.tree.nodes[b.to_u64()].size.cmp(s.tree.nodes[a.to_u64()].size))
+        ids.truncate(2000)
+        for id in ids {
+            if !s.tree.alive(id) { continue }
+            let n = s.tree.nodes[id.to_u64()]
+            out.push(item(s, macsweep.rules.normalize(s.tree.path(id)), n.size, 0, macsweep.text.ago(n.mtime, s.now)))
+        }
+    } else if s.page == 2 {
+        for g in 0..s.twins.len() {
+            let t = s.twins[g]
+            out.push(Row { what: .Head, path: t.copies[0].path.clone(), name: macsweep.rules.leaf(t.copies[0].path), detail: "${t.copies.len()} copies of ${macsweep.text.bytes(t.size)}", size: t.savings(), owner: g, open: true })
+            for c in t.copies { out.push(item(s, c.path, t.size, g, macsweep.text.ago(c.mtime, s.now))) }
+        }
+    } else if s.page == 3 {
+        for c in 0..s.junk.len() {
+            let j = s.junk[c]
+            out.push(Row { what: .Head, path: "", name: j.title.clone(), detail: j.detail.clone(), size: j.total(), owner: c, open: j.open, note: if j.permanent { "for good" } else if j.safe { "comes back" } else { "check first" } })
+            if j.open { for i in j.items { let r = item(s, i.path, i.size, c, ""); r.name = i.name.clone(); out.push(move r) } }
+        }
+    } else if s.page == 4 {
+        for a in 0..s.apps.len() {
+            let p = s.apps[a]
+            let extra = p.total() - p.size
+            let used = if p.running { "running" } else { macsweep.text.ago(p.used, s.now) }
+            out.push(Row { what: .Head, path: p.path.clone(), name: p.name.clone(), detail: if extra > 0 { "${p.version}  +${macsweep.text.bytes(extra)} left around" } else { p.version.clone() }, size: p.total(), owner: a, open: p.open, note: used })
+            if p.open {
+                out.push(item(s, p.path, p.size, a, "the app"))
+                for x in p.parts { out.push(item(s, x.path, x.size, a, "")) }
+            }
+        }
+    } else if s.page == 5 {
+        for h in s.hits { out.push(item(s, h.path, h.size, 0, "")) }
+    } else if s.page == 6 {
+        for c in s.changes {
+            let r = item(s, macsweep.rules.normalize(c.path), c.by(), 0, "${macsweep.text.bytes(c.before)} → ${macsweep.text.bytes(c.after)}")
+            r.dim = !c.grew()
+            out.push(move r)
+        }
+    } else if s.page == 7 {
+        for i in 0..s.log.len() {
+            let e = s.log[i]
+            let r = item(s, e.path, e.size, i, macsweep.text.ago(e.at, s.now))
+            r.detail = if e.what == "T" { "moved to the Trash" } else if e.what == "D" { "deleted for good" } else if e.what == "R" { "put back" } else { e.note.clone() }
+            r.dim = e.what != "T"
+            out.push(move r)
+        }
+    }
+    s.rows = move out
+    if s.cursor >= s.rows.len() { s.cursor = if s.rows.len() == 0 { 0 } else { s.rows.len() - 1 } }
+    clamp(mut s)
+}
+
+fn clamp(mut s: State) {
+    let most = s.rows.len().to_f32() * ROW - s.list_h()
+    if s.scroll > most { s.scroll = most }
+    if s.scroll < 0.0 { s.scroll = 0.0 }
+}
+
+fn show_cursor(mut s: State) {
+    let y = s.cursor.to_f32() * ROW
+    if y < s.scroll { s.scroll = y }
+    if y + ROW > s.scroll + s.list_h() { s.scroll = y + ROW - s.list_h() }
+    clamp(mut s)
+}
+
+/// The path keyboard commands act on.
+pub fn State.target(s: State) -> str {
+    if s.page == 0 {
+        let k = s.map_kids()
+        if s.cursor < k.len() && s.tree.nodes[k[s.cursor].to_u64()].kind != .Rest { return macsweep.rules.normalize(s.tree.path(k[s.cursor])) }
+        return ""
+    }
+    if s.cursor < s.rows.len() { s.rows[s.cursor].path.clone() } else { "" }
+}
+
+/// What the map's side list shows for the open folder.
+pub fn State.map_kids(s: State) -> Vec<u32> {
+    if s.tree.is_empty() { return [] }
+    [k for k in s.tree.kids[s.at.to_u64()]]
+}
+
+pub fn State.start(mut s: State, move args: Vec<str>) {
+    for j in s.jobs { if j[0] == args[0] && args[0] != "back" { return } }
+    if s.busy == args[0] && args[0] != "back" { return }
+    s.jobs.push(move args)
+}
+
+fn go(mut s: State, p: u64) {
+    s.page = p
+    s.cursor = 0
+    s.scroll = 0.0
+    s.notice = ""
+    // A page looks for itself once per run; after that it's the button's job.
+    if p == 2 && !s.tree.is_empty() && s.twins.len() == 0 && !s.ran.contains("twins") { s.start(["twins"]) }
+    if p == 3 && s.junk.len() == 0 && !s.ran.contains("junk") { s.start(["junk"]) }
+    if p == 4 && s.apps.len() == 0 && !s.ran.contains("apps") { s.start(["apps"]) }
+    s.refresh()
+}
+
+pub fn action(s: State) -> str {
+    if s.page == 2 { "twins" } else if s.page == 3 { "junk" } else if s.page == 4 { "apps" } else { "scan" }
+}
+
+pub const COMMANDS: [str; 14] = [
+    "Go to the map", "Go to large files", "Find duplicate files", "Find junk", "Go to apps", "Search by name", "See what grew", "Open the log",
+    "Scan the disk", "Review the basket", "Clear the basket", "Put the last sweep back", "Open Full Disk Access settings", "Choose all junk that comes back",
+]
+
+pub fn State.matches(s: State) -> Vec<u64> {
+    let q = macsweep.rules.lower(s.ptext)
+    let out: Vec<u64> = []
+    for i in 0..COMMANDS.len() { if q.is_empty() || macsweep.rules.lower(COMMANDS[i]).contains(q) { out.push(i) } }
+    out
+}
+
+fn command(mut s: State, c: u64) {
+    s.palette = false
+    if c < 8 { go(mut s, c) }
+    else if c == 8 { s.start(["scan"]) }
+    else if c == 9 { s.sheet = s.order.len() > 0 }
+    else if c == 10 { update(mut s, .ClearBasket) }
+    else if c == 11 { update(mut s, .PutAllBack) }
+    else if c == 12 { s.asks.push(.Settings) }
+    else {
+        go(mut s, 3)
+        for i in 0..s.junk.len() {
+            if s.junk[i].safe && s.head_mark(i) != 2 { for (p, n) in s.members(i) { let _ = add(mut s, p, n) } }
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .Page(p) => go(mut s, p)
+        .Open(id) => {
+            if id.to_u64() < s.tree.nodes.len() && s.tree.nodes[id.to_u64()].kind == .Dir { s.at = id; s.cursor = 0; s.scroll = 0.0 }
+        }
+        .Up => {
+            if s.page == 0 && !s.tree.is_empty() && s.at != 0u32 {
+                let from = s.at
+                s.at = s.tree.nodes[s.at.to_u64()].parent
+                s.cursor = 0
+                let k = s.map_kids()
+                for i in 0..k.len() { if k[i] == from { s.cursor = i } }
+            }
+        }
+        .Tick => s.tick += 1
+        .Resized(i) => { if i.w > 0.0 { s.w = i.w; s.h = i.h; clamp(mut s) } }
+        .Wheel(dy) => { s.scroll += dy; clamp(mut s) }
+        .Cursor(i) => s.cursor = i
+        .Move(d) => {
+            let n = if s.page == 0 { s.map_kids().len() } else { s.rows.len() }
+            if n > 0 {
+                let to = s.cursor.to_i64() + d
+                s.cursor = if to < 0 { 0 } else if to.to_u64() >= n { n - 1 } else { to.to_u64() }
+                if s.page > 0 { show_cursor(mut s) }
+            }
+        }
+        .Pick(i) => { s.cursor = i; pick(mut s, i) }
+        .PickHere => {
+            if s.page == 0 {
+                let p = s.target()
+                let k = s.map_kids()
+                if !p.is_empty() { s.notice = ""; toggle(mut s, p, s.tree.nodes[k[s.cursor].to_u64()].size) }
+            } else { let c = s.cursor; pick(mut s, c) }
+        }
+        .OpenHere => {
+            if s.page == 0 {
+                let k = s.map_kids()
+                if s.cursor < k.len() { update(mut s, .Open(k[s.cursor])) }
+            } else { let c = s.cursor; update(mut s, .Fold(c)) }
+        }
+        .Fold(i) => if i < s.rows.len() && s.rows[i].what == .Head {
+            let o = s.rows[i].owner
+            s.cursor = i
+            if s.page == 3 { s.junk[o].open = !s.junk[o].open }
+            if s.page == 4 { s.apps[o].open = !s.apps[o].open }
+            s.refresh()
+        }
+        .PickPath(p) => {
+            let size = match s.tree.find(from_root(s, p)) { .Some(id) => s.tree.nodes[id.to_u64()].size, .None => 0 }
+            s.notice = ""
+            toggle(mut s, p, size)
+        }
+        .Drop(p) => { drop(mut s, p); if s.order.len() == 0 { s.sheet = false } }
+        .ClearBasket => { s.basket = Map.new(); s.order = []; s.sheet = false }
+        .Kind(k) => { s.kind = k; s.cursor = 0; s.scroll = 0.0; s.refresh() }
+        .Age(a) => { s.age = a; s.cursor = 0; s.scroll = 0.0; s.refresh() }
+        .Typed(t) => s.query = move t
+        .Search => if s.query.len() >= 2 && s.busy != "find" { s.searched = s.query.clone(); let q = s.query.clone(); s.start(["find", move q]) }
+        .Scan => { let a = action(s); s.start([move a]) }
+        .Look => { let t = s.target(); if !t.is_empty() { s.asks.push(.Look(move t)) } }
+        .Reveal => { let t = s.target(); if !t.is_empty() { s.asks.push(.Reveal(move t)) } }
+        .Access => s.asks.push(.Settings)
+        .Basket => s.sheet = !s.sheet && s.order.len() > 0
+        .Close => {
+            if s.palette { s.palette = false } else if s.sheet { s.sheet = false } else if !s.notice.is_empty() { s.notice = "" }
+            else if s.page == 0 { update(mut s, .Up) }
+        }
+        .Sweep => if s.order.len() > 0 && s.sheet { s.sheet = false; s.start(["sweep"]) }
+        .PutBack(i) => if i < s.log.len() && s.log[i].what == "T" { let (a, b) = (s.log[i].note.clone(), s.log[i].path.clone()); s.start(["back", move a, move b]) }
+        .PutAllBack => {
+            let u = move s.undo
+            s.undo = []
+            s.notice = ""
+            for (a, b) in u { s.start(["back", a.clone(), b.clone()]) }
+        }
+        .Cancel => { s.cancel = true; s.jobs = [] }
+        .Palette => { s.palette = !s.palette; s.ptext = ""; s.pat = 0 }
+        .PaletteTyped(t) => { s.ptext = move t; s.pat = 0 }
+        .PaletteMove(d) => {
+            let n = s.matches().len()
+            if n > 0 { s.pat = ((s.pat + n).to_i64() + d).to_u64() % n }
+        }
+        .PaletteGo(c) => command(mut s, c)
+        .PaletteEnter => { let m = s.matches(); if s.pat < m.len() { let c = m[s.pat]; command(mut s, c) } }
+        .Dismiss => s.notice = ""
+    }
+}
+
+/// A path as the scanned tree spells it.
+pub fn from_root(s: State, path: str) -> str {
+    if s.tree.root == macsweep.rules.DATA_VOLUME { "${macsweep.rules.DATA_VOLUME}${path}" } else { path.clone() }
+}
+
+/// Takes swept items out of every page without looking at the disk again.
+pub fn State.swept(mut s: State, done: [macsweep.sweep.Entry]) {
+    let (n, size, stuck) = (0u64, 0u64, 0u64)
+    let trashed = false
+    let why = ""
+    let gone: Set<str> = Set.new()
+    s.undo = []
+    for e in done {
+        if e.what == "F" || (e.what == "S" && e.note != "Already gone") { stuck += 1; why = e.note.clone(); continue }
+        gone.insert(e.path.clone())
+        drop(mut s, e.path)
+        if e.what == "S" { continue }
+        n += 1
+        size += e.size
+        if e.what == "T" { trashed = true; s.undo.push((e.note.clone(), e.path.clone())) }
+        if s.tree.find(from_root(s, e.path)) is .Some(id) {
+            if s.at == id { s.at = 0u32 }
+            s.tree.remove(id)
+        }
+    }
+    // The open folder may have been inside something that's gone.
+    if !s.tree.is_empty() && !s.tree.alive(s.at) { s.at = 0u32; s.cursor = 0 }
+    for c in mut s.junk {
+        c.items.retain(|i| !gone.contains(i.path))
+    }
+    s.junk.retain(|c| c.items.len() > 0)
+    for g in mut s.twins {
+        g.copies.retain(|c| !gone.contains(c.path))
+    }
+    s.twins.retain(|g| g.copies.len() > 1)
+    s.apps.retain(|a| !gone.contains(a.path))
+    for a in mut s.apps { a.parts.retain(|p| !gone.contains(p.path)) }
+    s.hits.retain(|h| !gone.contains(h.path))
+    let count = if n == 1 { "1 item" } else { "${macsweep.text.count(n)} items" }
+    let bytes = macsweep.text.bytes(size)
+    s.notice = if n == 0 { "Nothing moved." } else if trashed { "${count}, ${bytes}, now in the Trash. Empty it to get the space back." } else { "${count} deleted, ${bytes} freed." }
+    if stuck > 0 { s.notice = "${s.notice} ${stuck} stayed: ${why}" }
+    s.notice_undo = trashed
+    s.refresh()
+}

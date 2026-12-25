@@ -1,0 +1,147 @@
+/// What may be removed, and what each file is. Pure functions: every safety rule is tested.
+namespace macsweep.rules
+
+pub const DATA_VOLUME: str = "/System/Volumes/Data"
+
+/// Maps `/System/Volumes/Data/Users/..` to its firmlinked form `/Users/..`.
+pub fn normalize(path: str) -> str {
+    if path == DATA_VOLUME { return "/" }
+    if path.starts_with("/System/Volumes/Data/") { return path[DATA_VOLUME.len()..path.len()].clone() }
+    path.clone()
+}
+
+/// `p` is `dir` or somewhere below it.
+pub fn within(p: str, dir: str) -> bool { p == dir || p.starts_with("${dir}/") }
+
+/// The last component of a path.
+pub fn leaf(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47u8 { return p[i..p.len()].clone() }
+        i -= 1
+    }
+    p.clone()
+}
+
+/// The folder that holds `p`.
+pub fn parent(p: str) -> str {
+    let i = p.len()
+    while i > 1 {
+        i -= 1
+        if p.byte(i) == 47u8 { return p[0..i].clone() }
+    }
+    "/"
+}
+
+/// Lowercase ASCII copy.
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+/// Extension in lowercase without the dot, or "".
+pub fn ext(name: str) -> str {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == 46u8 { return lower(name[i + 1..name.len()].clone()) }
+    }
+    ""
+}
+
+/// Why a path must not be removed, or "" if it may go to the Trash.
+pub fn protection(raw: str, home: str) -> str {
+    let p = normalize(raw)
+    if p == "/" || p.is_empty() || !p.starts_with("/") { return "Volume root" }
+    for part in p.split("/") { if part == ".." || part == "." { return "Unclear path" } }
+    let allowed = p.starts_with("/usr/local/") || p.starts_with("/opt/")
+    if !allowed {
+        for s in ["/System", "/bin", "/sbin", "/usr", "/etc", "/var", "/private/etc", "/private/var/db", "/private/var/vm", "/Library/Apple", "/cores", "/dev"] {
+            if within(p, s) { return "Part of macOS" }
+        }
+    }
+    if p.contains(".app/") { return "Inside an app bundle" }
+    if p.contains("/.git/") { return "Part of a git repository" }
+    if p == home || within(home, p) { return "Essential folder" }
+    for s in ["/Library", "/Desktop", "/Documents", "/Downloads", "/Pictures", "/Movies", "/Music", "/Applications", "/Library/Mobile Documents", "/Library/Application Support", "/Library/Preferences", "/Library/Containers", "/Library/Caches", "/.Trash", "/.ssh", "/.gnupg"] {
+        if p == "${home}${s}" { return "Essential folder" }
+    }
+    for s in ["/Applications", "/Library", "/Users", "/Volumes", "/private", "/opt", "/opt/homebrew", "/usr/local"] {
+        if p == s { return "Essential folder" }
+    }
+    if within(p, "${home}/Library/Keychains") || within(p, "${home}/.ssh") || within(p, "${home}/.gnupg") { return "Keys and passwords" }
+    ""
+}
+
+/// Project output a tool rebuilds: the folder's name and the file beside it that proves it.
+pub const BUILD_DIRS: [(str, str); 13] = [
+    ("node_modules", "package.json"), ("target", "Cargo.toml"), (".build", "Package.swift"), ("Pods", "Podfile"),
+    ("build", "build.gradle.kts"), ("build", "build.gradle"), (".cxx", "build.gradle.kts"), (".cxx", "build.gradle"),
+    (".gradle", "settings.gradle.kts"), (".gradle", "settings.gradle"), (".blood", "package.blood"),
+    (".next", "package.json"), (".svelte-kit", "package.json"),
+]
+
+/// `dir` is build output when one of the names beside it is its marker.
+pub fn is_build_dir(dir: str, beside: [str]) -> bool {
+    for (name, marker) in BUILD_DIRS {
+        if dir == name {
+            for b in beside { if b == marker { return true } }
+        }
+    }
+    false
+}
+
+/// Could `dir` be one of the user's own projects? Apps, editors' extensions and tools installed in
+/// hidden folders carry `node_modules` and the like too, and nothing would ever rebuild those.
+pub fn may_hold_projects(raw: str, home: str) -> bool {
+    let dir = normalize(raw)
+    if !within(dir, home) || within(dir, "${home}/Library") || within(dir, "${home}/Applications") { return false }
+    let below = dir[home.len()..dir.len()].clone()
+    !below.contains("/.") && !below.contains(".app/") && !below.ends_with(".app") && !below.contains("/node_modules")
+}
+
+/// May the duplicate finder offer files from here? A repository's objects, an app's data and what's
+/// inside a photo library are parts of something bigger: losing one breaks the rest.
+pub fn may_have_twins(raw: str, home: str) -> bool {
+    let p = normalize(raw)
+    if !within(p, home) || within(p, "${home}/Library") { return false }
+    if p[home.len()..p.len()].clone().contains("/.") { return false }
+    for b in [".app/", ".photoslibrary/", ".musiclibrary/", ".tvlibrary/", ".fcpbundle/", ".logicx/", ".band/", ".sparsebundle/", ".xcodeproj/", ".framework/", ".vmwarevm/", ".utm/"] {
+        if p.contains(b) { return false }
+    }
+    true
+}
+
+/// Folders below home that apps and tools refill by themselves.
+pub const CACHE_DIRS: [str; 13] = [
+    "/Library/Caches", "/Library/Logs", "/Library/Developer/Xcode/DerivedData", "/Library/Developer/CoreSimulator/Caches",
+    "/.npm/_cacache", "/.gradle/caches", "/.cargo/registry", "/.bun/install/cache", "/.yarn/berry/cache",
+    "/Library/pnpm/store", "/go/pkg/mod", "/.cache", "/.cocoapods/repos",
+]
+
+pub fn is_cache_dir(path: str, home: str) -> bool {
+    if !path.starts_with(home) { return false }
+    for c in CACHE_DIRS { if path == "${home}${c}" { return true } }
+    false
+}
+
+pub fn kind_of(name: str) -> str {
+    let e = ext(name)
+    for (kind, list) in [
+        ("video", " mp4 mov m4v mkv avi wmv webm mpg mpeg braw "),
+        ("audio", " mp3 m4a aac wav aiff aif flac ogg opus caf "),
+        ("image", " jpg jpeg png gif heic heif tiff tif bmp webp raw cr2 cr3 nef arw dng psd "),
+        ("archive", " zip rar 7z tar gz tgz bz2 xz zst apk aab aar "),
+        ("disk image", " dmg iso img qcow2 vmdk vdi sparseimage ipsw xip pkg mpkg "),
+        ("document", " pdf doc docx xls xlsx ppt pptx key pages numbers txt rtf md epub csv "),
+        ("model", " gguf safetensors onnx mlmodelc pt ckpt "),
+        ("developer", " o a dylib so jar class pyc wasm sqlite sqlite3 db pack idx rlib rmeta "),
+    ] {
+        if !e.is_empty() && list.contains(" ${e} ") { return kind.clone() }
+    }
+    "file"
+}

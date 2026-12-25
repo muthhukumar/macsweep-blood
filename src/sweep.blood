@@ -1,0 +1,106 @@
+/// The only code that removes anything. Every path is checked again here, whatever asked for it.
+namespace macsweep.sweep
+
+pub struct Entry {
+    pub at: i64
+    /// T moved to Trash, D deleted for good, R put back, S skipped, F failed.
+    pub what: str
+    pub size: u64
+    pub path: str
+    /// Where it went in the Trash, or why it stayed.
+    pub note: str
+}
+
+pub fn write(list: [Entry]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for e in list { b.push_str("${e.what}\t${e.at}\t${e.size}\t${macsweep.tree.escape(e.path)}\t${macsweep.tree.escape(e.note)}\n") }
+    b
+}
+
+pub fn parse(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 5 { out.push(Entry { what: f[0].clone(), at: std.num.parse_i64(f[1]) ?? 0, size: std.num.parse_u64(f[2]) ?? 0, path: macsweep.tree.unescape(f[3]), note: macsweep.tree.unescape(f[4]) }) }
+    }
+    out
+}
+
+/// Drops repeats and anything inside something else that's also going.
+pub fn outermost(paths: [str]) -> Vec<str> {
+    let sorted: Vec<str> = [macsweep.rules.normalize(p) for p in paths]
+    sorted.sort()
+    let out: Vec<str> = []
+    let set: Set<str> = Set.new()
+    for p in sorted {
+        let up = p.clone()
+        let covered = set.contains(p)
+        while !covered && up.len() > 1 { up = macsweep.rules.parent(up); covered = set.contains(up) }
+        if !covered { set.insert(p.clone()); out.push(p.clone()) }
+    }
+    out
+}
+
+/// Only things directly in the user's Trash may be deleted for good. Going deeper could pass
+/// through a link that leads out of the Trash.
+pub fn may_delete(path: str, home: str) -> bool {
+    let p = macsweep.rules.normalize(path)
+    let trash = "${home}/.Trash"
+    let name = macsweep.rules.leaf(p)
+    macsweep.rules.parent(p) == trash && !name.is_empty() && name != "." && name != ".."
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+pub fn run(paths: [str], home: str, on: |u64, u64, str| -> (), log: (move Entry) -> ()) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, macsweep.native.Mac } {
+    let out: Vec<Entry> = []
+    let list = outermost(paths)
+    for i in 0..list.len() {
+        on(i, list.len(), list[i])
+        let e = one(list[i], home)
+        log(Entry { at: e.at, what: e.what.clone(), size: e.size, path: e.path.clone(), note: e.note.clone() })
+        out.push(move e)
+    }
+    out
+}
+
+fn one(p: str, home: str) -> Entry needs { std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, macsweep.native.Mac } {
+    if !macsweep.store.exists(p) { return Entry { what: "S", at: now(), size: 0, path: p.clone(), note: "Already gone" } }
+    if may_delete(p, home) {
+        let size = macsweep.store.size_of(p, home)
+        let why = try { std.sys.Fs.remove_tree(p)?; "" } catch { std.sys.IoError { .. } => "Could not delete it" }
+        return Entry { what: if why.is_empty() { "D" } else { "F" }, at: now(), size, path: p.clone(), note: why }
+    }
+    let why = macsweep.rules.protection(p, home)
+    if !why.is_empty() { return Entry { what: "S", at: now(), size: 0, path: p.clone(), note: why } }
+    let size = macsweep.store.size_of(p, home)
+    match macsweep.native.trash(p) {
+        .Ok(went) => Entry { what: "T", at: now(), size, path: p.clone(), note: went.clone() }
+        .Err(e) => Entry { what: "F", at: now(), size: 0, path: p.clone(), note: e.clone() }
+    }
+}
+
+priv fn stuck(path: str, note: str) -> Entry needs { std.sys.Clock } { Entry { what: "F", at: now(), size: 0, path: path.clone(), note: note.clone() } }
+
+/// Moves a trashed item back to where it was. Never replaces something that's there now.
+pub fn put_back(went: str, path: str, home: str) -> Entry needs { std.sys.Fs, std.sys.Clock, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    if !may_delete(went, home) { return stuck(path, "Not in the Trash") }
+    if !macsweep.store.exists(went) { return stuck(path, "No longer in the Trash") }
+    if macsweep.store.exists(path) { return stuck(path, "Something else is there now") }
+    let size = macsweep.store.size_of(went, home)
+    try {
+        std.sys.Fs.make_dir_all(macsweep.rules.parent(path))?
+        std.sys.Fs.rename(went, path)?
+    } catch { std.sys.IoError { .. } => return stuck(path, "Could not move it back") }
+    Entry { what: "R", at: now(), size, path: path.clone(), note: went.clone() }
+}
+
+/// Newest first, at most 5000.
+pub fn remember(home: str, news: [Entry]) -> bool needs { std.sys.Fs } {
+    let b = write(news)
+    let n = news.len()
+    let old = parse(macsweep.store.read(macsweep.store.file(home, "log.tsv")))
+    if old.len() + n > 5000 { old.truncate(5000 - std.num.min(n, 5000)) }
+    b.push_bytes(write(old.view_of()).view_of())
+    macsweep.store.save(home, "log.tsv", b.view_of())
+}

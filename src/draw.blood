@@ -1,0 +1,562 @@
+/// The window: a header with tabs, a left rail that says what the page is, the page, and the basket.
+namespace macsweep.draw
+
+const RAIL: f32 = 232.0
+const PAD: f32 = 28.0
+
+const ABOUT: [str; 8] = [
+    "bigger box, more disk. red boxes come back by themselves.",
+    "every file over 10 MB. narrow it down by kind and age.",
+    "same bytes, stored twice. clones already share space and don't count.",
+    "caches, build output, old emulators. grouped by what happens when it's gone.",
+    "each app with everything it left in your Library.",
+    "every file whose name matches, through Spotlight.",
+    "what grew and what shrank since the scan before.",
+    "everything this app ever moved. most of it can come back.",
+]
+
+fn main_w(s: macsweep.state.State) -> f32 { s.w - RAIL - PAD * 2.0 }
+
+pub fn window(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let root = v.style(ui.Style { bg: .Some(macsweep.theme.ground()), font: ui.Font.sized(13.0, macsweep.theme.MONO), color: .Some(macsweep.theme.ink()), clip_children: true })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            header(s, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                rail(s, mut v)
+                v.col("main", ui.Box { w: .Fixed(main_w(s) + PAD), h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: PAD, bottom: 0.0 } }) { mut v =>
+                    if s.page == 0 { map(s, mut v) } else { list(s, mut v) }
+                }
+            }
+            footer(s, mut v)
+        }
+        if s.sheet { sheet(s, mut v) }
+        if s.palette { palette(s, mut v) }
+    }
+    keys(s, mut v)
+}
+
+fn keys(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 107u32 }, cmd, .Palette)
+    v.key(.Escape, none, .Close)
+    if s.palette {
+        v.key(.Down, none, .PaletteMove(1)); v.key(.Up, none, .PaletteMove(-1)); v.key(.Enter, none, .PaletteEnter)
+        return
+    }
+    for i in 0..8 { v.key(.Char { ch: 49u32 + i.to_u32() }, cmd, .Page(i)) }
+    v.key(.Char { ch: 114u32 }, cmd, .Scan)
+    v.key(.Char { ch: 98u32 }, cmd, .Basket)
+    if s.sheet { v.key(.Enter, cmd, .Sweep); return }
+    v.key(.Down, none, .Move(1)); v.key(.Up, none, .Move(-1))
+    v.key(.PageDown, none, .Move(12)); v.key(.PageUp, none, .Move(-12))
+    if s.page == 5 { v.key(.Enter, none, .Search); return }
+    for i in 0..8 { v.key(.Char { ch: 49u32 + i.to_u32() }, none, .Page(i)) }
+    v.key(.Enter, none, .OpenHere); v.key(.Backspace, none, .Up); v.key(.Space, none, .Look)
+    v.key(.Char { ch: 106u32 }, none, .Move(1)); v.key(.Char { ch: 107u32 }, none, .Move(-1))
+    v.key(.Char { ch: 97u32 }, none, .PickHere); v.key(.Char { ch: 114u32 }, none, .Reveal)
+}
+
+fn drop_mark(mut v: ui.View<macsweep.state.Msg>) {
+    v.canvas("drop", ui.Size { w: 20.0, h: 27.0 }) { mut c, _ =>
+        let red = macsweep.theme.red()
+        c.line(ui.canvas.Pt.new(10.0, 17.0), ui.canvas.Pt.new(10.0, 17.2), ui.canvas.StrokeStyle { width: 18.0, ink: red, caps: ui.CAP_ROUND })
+        c.tri_solid(ui.canvas.Pt.new(10.0, 0.0), ui.canvas.Pt.new(1.9, 13.0), ui.canvas.Pt.new(18.1, 13.0), red, 0u32)
+    }
+}
+
+fn header(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    v.row("top", ui.Box { w: .Fill, h: .Fixed(macsweep.state.TOP), align: .Center, pad: ui.Insets { left: PAD, top: 20.0, right: PAD, bottom: 0.0 } }) { mut v =>
+        v.row("brand", ui.Box { w: .Fixed(RAIL), gap: 7.0, align: .Center }) { mut v =>
+            drop_mark(mut v)
+            macsweep.theme.say(mut v, "name", "MACSWEEP", 27.0, macsweep.theme.DISPLAY, macsweep.theme.red())
+        }
+        v.row("tabs", ui.Box { w: .Hug, gap: if s.w < 1040.0 { 14.0 } else { 22.0 }, align: .Center }) { mut v =>
+            for i in 0..8 {
+                let on = s.page == i
+                let name = macsweep.text.upper(macsweep.state.PAGES[i])
+                let f = ui.Font.sized(14.0, macsweep.theme.COND)
+                let w = v.measure_text(name, f) + 2.0
+                let st = v.style(ui.Style { font: f, color: .Some(if on { macsweep.theme.ink() } else { macsweep.theme.faint() }), hover_color: .Some(macsweep.theme.ink()) })
+                v.col_ix(i, ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+                    v.on_click(.Page(i))
+                    v.text("t", name, st)
+                    macsweep.theme.marker(mut v, "m", w, on)
+                }
+            }
+        }
+        v.space()
+        macsweep.theme.link(mut v, "k", "⌘K", .Palette)
+    }
+}
+
+fn wrap<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, macsweep.theme.MONO), color: .Some(color) })
+    // OpenMono has one width, so lines can be broken here exactly.
+    let most = (w / 7.8).to_u64()
+    v.col(key, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
+        let line = ""
+        let n: u64 = 0
+        for word in text.split(" ") {
+            if !line.is_empty() && line.len() + word.len() + 1 > most { v.item_styled(n, line, st); n += 1; line = "" }
+            if !line.is_empty() { line.push(" ") }
+            line.push(word)
+        }
+        if !line.is_empty() { v.item_styled(n, line, st) }
+    }
+}
+
+fn rail(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let w = RAIL - 32.0
+    v.col("rail", ui.Box { w: .Fixed(RAIL + PAD), h: .Fill, gap: 14.0, pad: ui.Insets { left: PAD, top: 6.0, right: 32.0, bottom: 0.0 } }) { mut v =>
+        let titles = ["THE MAP", "LARGE FILES", "TWINS", "JUNK", "APPS", "SEARCH", "TRENDS", "THE LOG"]
+        macsweep.theme.say(mut v, "title", titles[s.page], 19.0, macsweep.theme.COND, macsweep.theme.ink())
+        wrap(mut v, "about", ABOUT[s.page], w, macsweep.theme.soft())
+        if s.page >= 1 && s.page != 7 && s.page != 5 && s.rows.len() > 0 {
+            v.row("sum", ui.Box { w: .Fixed(w), gap: 8.0, align: .Center }) { mut v =>
+                macsweep.theme.stamp(mut v, "n", macsweep.text.bytes(summed(s)), 13.0)
+                macsweep.theme.say(mut v, "l", ["", "listed", "wasted", "to clear", "in apps", "", "moved", ""][s.page], 13.0, macsweep.theme.MONO, macsweep.theme.soft())
+            }
+        }
+        if s.page == 0 && s.h > 660.0 && !s.tree.is_empty() && !s.moon.is_none() {
+            v.image("moon", ui.Size { w: 196.0, h: 196.0 }, s.moon)
+        }
+        if s.page == 0 && s.total > 0 {
+            let used = s.total - s.free
+            v.row("used", ui.Box { w: .Fixed(w), gap: 8.0, align: .Center }) { mut v =>
+                macsweep.theme.stamp(mut v, "p", "${used * 100 / s.total}% FULL", 13.0)
+                macsweep.theme.say(mut v, "f", "${macsweep.text.bytes(s.free)} free", 13.0, macsweep.theme.MONO, macsweep.theme.ink())
+            }
+            if !s.tree.is_empty() {
+                wrap(mut v, "when", "${macsweep.text.count(s.tree.nodes[0].count)} files, scanned ${macsweep.text.ago(s.tree.at, s.now)}.", w, macsweep.theme.faint())
+                if s.tree.nodes[0].regen > 0 { wrap(mut v, "regen", "${macsweep.text.bytes(s.tree.nodes[0].regen)} comes back by itself.", w, macsweep.theme.faint()) }
+            }
+        }
+        if s.page == 1 { filters(s, mut v) }
+        if s.page == 3 && s.cursor < s.rows.len() && s.rows[s.cursor].owner < s.junk.len() {
+            // The highlighted category, explained in full.
+            let c = s.junk[s.rows[s.cursor].owner]
+            macsweep.theme.say(mut v, "jt", macsweep.theme.fits(c.title, w, 13.0), 13.0, macsweep.theme.BOLD, macsweep.theme.ink())
+            wrap(mut v, "jd", c.detail, w, macsweep.theme.faint())
+        }
+        if s.page != 5 && s.page != 7 && !s.tree.is_empty() || (s.page >= 3 && s.page <= 4) {
+            let a = macsweep.state.action(s)
+            let what = if a == "scan" { "scan again" } else { "look again" }
+            if s.busy != a { macsweep.theme.link(mut v, "again", "▸ ${what}", .Scan) }
+        }
+        v.spacer("push", .Fixed(1.0), .Fill)
+        if !s.full {
+            wrap(mut v, "fda", "no Full Disk Access, so some folders stay hidden.", w, macsweep.theme.faint())
+            macsweep.theme.link(mut v, "grant", "give access ↗", .Access)
+            v.spacer("fp", .Fill, .Fixed(8.0))
+        }
+    }
+}
+
+fn summed(s: macsweep.state.State) -> u64 {
+    let n: u64 = 0
+    for r in s.rows { if s.page < 2 || s.page > 4 || r.what == .Head { n += r.size } }
+    n
+}
+
+fn filters(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    v.col("kinds", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+        for i in 0..macsweep.state.KINDS.len() { choice(mut v, i, macsweep.state.KINDS[i], s.kind == i, .Kind(i)) }
+    }
+    v.col("ages", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+        for i in 0..macsweep.state.AGES.len() { choice(mut v, i, macsweep.state.AGES[i], s.age == i, .Age(i)) }
+    }
+}
+
+fn choice(mut v: ui.View<macsweep.state.Msg>, i: u64, text: str, on: bool, move msg: macsweep.state.Msg) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, macsweep.theme.MONO), color: .Some(if on { macsweep.theme.ink() } else { macsweep.theme.faint() }), hover_color: .Some(macsweep.theme.ink()) })
+    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(21.0), gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        macsweep.theme.say(mut v, "m", if on { "▸" } else { " " }, 13.0, macsweep.theme.MONO, macsweep.theme.red())
+        v.text("t", text, st)
+    }
+}
+
+// ---- map ----
+
+fn map(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    if s.tree.is_empty() { empty(s, mut v); return }
+    let w = main_w(s)
+    let side: f32 = if w > 760.0 { 300.0 } else { 0.0 }
+    crumbs(s, mut v, w)
+    let h = s.h - macsweep.state.TOP - macsweep.state.FOOT - 46.0
+    v.row("map", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 20.0 }) { mut v =>
+        treemap(s, mut v, if side > 0.0 { w - side - 20.0 } else { w }, h)
+        if side > 0.0 { kids(s, mut v, side, h) }
+    }
+}
+
+fn crumbs(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, w: f32) {
+    let ids: Vec<u32> = []
+    let cur = s.at
+    while cur != macsweep.tree.NONE { ids.push(cur); cur = s.tree.nodes[cur.to_u64()].parent }
+    v.row("crumbs", ui.Box { w: .Fixed(w), h: .Fixed(34.0), gap: 8.0, align: .Center }) { mut v =>
+        let n = ids.len()
+        // Only the last few folders fit; the first is always the disk.
+        let most: u64 = if w > 900.0 { 5 } else { 3 }
+        for i in 0..n {
+            let id = ids[n - 1 - i]
+            if i > 0 && i + most < n { if i == 1 { macsweep.theme.say(mut v, "dots", "…", 13.0, macsweep.theme.MONO, macsweep.theme.faint()) }; continue }
+            let last = i + 1 == n
+            let name = if i == 0 { "disk" } else { macsweep.text.middle(s.tree.nodes[id.to_u64()].name, 22) }
+            let st = v.style(ui.Style { font: ui.Font.sized(13.0, macsweep.theme.MONO), color: .Some(if last { macsweep.theme.ink() } else { macsweep.theme.faint() }), hover_color: .Some(macsweep.theme.hot()) })
+            v.row_ix(i, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.Open(id))
+                if i > 0 { macsweep.theme.say(mut v, "s", "/", 13.0, macsweep.theme.MONO, macsweep.theme.red()) }
+                v.text("n", name, st)
+            }
+        }
+        v.space()
+        macsweep.theme.say(mut v, "size", macsweep.text.bytes(s.tree.nodes[s.at.to_u64()].size), 13.0, macsweep.theme.BOLD, macsweep.theme.ink())
+    }
+}
+
+fn shade(n: macsweep.tree.Node, deep: bool) -> ui.Color {
+    // Red means tools and apps make it again; grey is yours.
+    if n.size > 0 && n.regen * 2 >= n.size { return if deep { ui.Color.from_rgb(0x7a1526u32, 1.0) } else { ui.Color.from_rgb(0x4b1a26u32, 1.0) } }
+    if n.kind == .Rest { return ui.Color.from_rgb(0x161616u32, 1.0) }
+    if deep { ui.Color.from_rgb(0x34322fu32, 1.0) } else { ui.Color.from_rgb(0x232221u32, 1.0) }
+}
+
+fn label(n: macsweep.tree.Node) -> str { if n.kind == .Rest { "${macsweep.text.count(n.count)} smaller files" } else { n.name.clone() } }
+
+fn boxes(s: macsweep.state.State, id: u32, w: f32, h: f32) -> Vec<macsweep.squarify.Cell> {
+    let sizes: Vec<f32> = []
+    for k in s.tree.kids[id.to_u64()] {
+        if sizes.len() >= 60 { break }
+        sizes.push(s.tree.nodes[k.to_u64()].size.to_f32())
+    }
+    macsweep.squarify.lay(sizes.view_of(), 0.0, 0.0, w, h)
+}
+
+fn treemap(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, w: f32, h: f32) {
+    v.stack("tree", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for c in boxes(s, s.at, w, h) {
+            if c.w < 5.0 || c.h < 5.0 { continue }
+            let id = s.tree.kids[s.at.to_u64()][c.ix]
+            let n = s.tree.nodes[id.to_u64()]
+            let path = macsweep.rules.normalize(s.tree.path(id))
+            let on = n.kind != .Rest && s.covered(path)
+            let (bw, bh) = (c.w - 3.0, c.h - 3.0)
+            let st = v.style(ui.Style {
+                bg: .Some(if on { macsweep.theme.red() } else { shade(n, false) }), clip_children: true, border_w: 1.0
+                border: .Some(if s.cursor == c.ix { macsweep.theme.ink() } else { ui.Color.clear() }), hover_border: .Some(macsweep.theme.red())
+            })
+            v.col_ix(c.ix, ui.Box { w: .Fixed(c.x + bw), h: .Fixed(c.y + bh), pad: ui.Insets { left: c.x, top: c.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("b", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: st }) { mut v =>
+                    v.on_click(if n.kind == .Dir { .Open(through(s, id)) } else { .Cursor(c.ix) })
+                    if on && !s.grain.is_none() { v.image("g", ui.Size { w: 1600.0, h: 40.0 }, s.grain) }
+                    if bw > 60.0 && bh > 24.0 {
+                        let ink = if on { macsweep.theme.ground() } else { macsweep.theme.ink() }
+                        v.row("h", ui.Box { w: .Fixed(bw), h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            let size = macsweep.text.bytes(n.size)
+                            let room = bw - 16.0
+                            let wide = room > size.len().to_f32() * 7.2 + 80.0
+                            macsweep.theme.say(mut v, "n", macsweep.theme.fits(if n.kind == .Dir { through_name(s, id) } else { label(n) }, if wide { room - size.len().to_f32() * 7.2 - 14.0 } else { room }, 12.0), 12.0, macsweep.theme.BOLD, ink)
+                            if wide { v.space(); macsweep.theme.say(mut v, "s", size, 12.0, macsweep.theme.MONO, if on { ink } else { macsweep.theme.soft() }) }
+                        }
+                    }
+                    if n.kind == .Dir && !on && bw > 70.0 && bh > 60.0 { inside(s, mut v, through(s, id), bw, bh) }
+                }
+            }
+        }
+    }
+}
+
+/// Follows folders that hold nearly everything of the one above, so the map shows what's really in there.
+fn through(s: macsweep.state.State, id: u32) -> u32 {
+    let cur = id
+    loop {
+        let k = s.tree.kids[cur.to_u64()]
+        if k.len() == 0 { return cur }
+        let n = s.tree.nodes[k[0].to_u64()]
+        if n.kind != .Dir || n.size * 10 < s.tree.nodes[cur.to_u64()].size * 9 { return cur }
+        cur = k[0]
+    }
+}
+
+fn through_name(s: macsweep.state.State, id: u32) -> str {
+    let to = through(s, id)
+    if to == id { return label(s.tree.nodes[id.to_u64()]) }
+    let out = ""
+    let cur = to
+    while cur != id { out = "/${s.tree.nodes[cur.to_u64()].name}${out}"; cur = s.tree.nodes[cur.to_u64()].parent }
+    "${s.tree.nodes[id.to_u64()].name}${out}"
+}
+
+/// The fold arrow, drawn so it never depends on a font.
+fn fold(mut v: ui.View<macsweep.state.Msg>, open: bool) {
+    v.canvas("f", ui.Size { w: 10.0, h: 10.0 }) { mut c, _ =>
+        let r = macsweep.theme.red()
+        if open { c.tri_solid(ui.canvas.Pt.new(1.0, 2.5), ui.canvas.Pt.new(9.0, 2.5), ui.canvas.Pt.new(5.0, 8.0), r, 0u32) }
+        else { c.tri_solid(ui.canvas.Pt.new(2.5, 1.0), ui.canvas.Pt.new(8.0, 5.0), ui.canvas.Pt.new(2.5, 9.0), r, 0u32) }
+    }
+}
+
+/// The folder's own contents, one level down.
+fn inside(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, id: u32, w: f32, h: f32) {
+    for c in boxes(s, id, w - 10.0, h - 29.0) {
+        if c.w < 6.0 || c.h < 6.0 { continue }
+        let kid = s.tree.kids[id.to_u64()][c.ix]
+        let n = s.tree.nodes[kid.to_u64()]
+        let (bw, bh) = (c.w - 2.0, c.h - 2.0)
+        let st = v.style(ui.Style { bg: .Some(shade(n, true)), clip_children: true, border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(macsweep.theme.hot()) })
+        v.col_ix(c.ix, ui.Box { w: .Fixed(5.0 + c.x + bw), h: .Fixed(24.0 + c.y + bh), pad: ui.Insets { left: 5.0 + c.x, top: 24.0 + c.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("c", ui.Box { w: .Fixed(bw), h: .Fixed(bh), style: st }) { mut v =>
+                v.on_click(.Open(if n.kind == .Dir { kid } else { id }))
+                if bw > 64.0 && bh > 20.0 {
+                    v.row("t", ui.Box { w: .Fixed(bw), h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                        macsweep.theme.say(mut v, "n", macsweep.theme.fits(label(n), bw - 12.0, 11.0), 11.0, macsweep.theme.MONO, ui.Color.from_rgb(0xcfcac4u32, 1.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kids(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, w: f32, h: f32) {
+    let k = s.map_kids()
+    let fit = (h / 40.0).to_u64()
+    let first = if s.cursor >= fit { s.cursor + 1 - fit } else { 0 }
+    let top = if k.len() > 0 { s.tree.nodes[k[0].to_u64()].size } else { 1 }
+    v.col("kids", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for i in first..std.num.min(k.len(), first + fit) {
+            let id = k[i]
+            let n = s.tree.nodes[id.to_u64()]
+            let path = macsweep.rules.normalize(s.tree.path(id))
+            let here = s.cursor == i
+            let st = v.style(ui.Style { bg: .Some(if here { macsweep.theme.panel() } else { macsweep.theme.ground() }), hover_bg: .Some(macsweep.theme.panel()) })
+            v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                if n.kind != .Rest && s.can_go(path) { tick(mut v, "tick", if s.covered(path) { 2 } else { 0 }, .PickPath(path.clone())) } else { v.spacer("tick", .Fixed(16.0), .Fixed(16.0)) }
+                v.col("c", ui.Box { w: .Fixed(w - 38.0), gap: 5.0 }) { mut v =>
+                    v.on_click(if n.kind == .Dir { .Open(id) } else { .Cursor(i) })
+                    v.row("l", ui.Box { w: .Fixed(w - 38.0) }) { mut v =>
+                        macsweep.theme.cell(mut v, "n", label(n), w - 38.0 - 80.0, if n.kind == .Rest { macsweep.theme.faint() } else { macsweep.theme.ink() }, false)
+                        macsweep.theme.cell(mut v, "s", macsweep.text.bytes(n.size), 80.0, macsweep.theme.soft(), true)
+                    }
+                    macsweep.theme.bar(mut v, "b", w - 38.0, 5.0, n.size.to_f32() / std.f32.max(1.0, top.to_f32()), s.grain, s.hatch)
+                }
+            }
+        }
+    }
+}
+
+/// A square that's empty, half or fully stamped.
+fn tick(mut v: ui.View<macsweep.state.Msg>, key: str, mark: u64, move msg: macsweep.state.Msg) {
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(if mark > 0 { macsweep.theme.red() } else { ui.Color.from_rgb(0x5a5a5au32, 1.0) }), hover_border: .Some(macsweep.theme.hot()), pad: ui.Insets.all(3.0) })
+    let fill = v.style(ui.Style { bg: .Some(macsweep.theme.red()) })
+    v.col(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: st, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        if mark > 0 { v.rect("f", ui.Box { w: .Fixed(10.0), h: .Fixed(if mark == 2 { 10.0 } else { 3.0 }), style: fill }) }
+    }
+}
+
+// ---- lists ----
+
+fn empty(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let a = macsweep.state.action(s)
+    let busy = s.busy == a || (s.page == 5 && s.busy == "find")
+    v.col("empty", ui.Box { w: .Fixed(main_w(s)), h: .Fill, gap: 18.0, justify: .Center, align: .Center }) { mut v =>
+        if !s.moon.is_none() && s.page == 0 { v.image("m", ui.Size { w: 210.0, h: 210.0 }, s.moon) }
+        let (word, rest) = if busy { ("LOOKING", "this takes a few seconds.") }
+            else if s.page == 0 { ("NOT SCANNED", "scan the disk to see where the space went.") }
+            else if s.page == 5 { if s.searched.is_empty() { ("SEARCH", "type a name and press return.") } else { ("NOTHING", "no file in your home folder has that name.") } }
+            else if s.page == 6 { if s.since == 0 { ("ONE SCAN", "trends need two scans. come back after the next one.") } else { ("STEADY", "nothing moved by more than 5 MB.") } }
+            else if s.page == 7 { ("CLEAN", "nothing has been removed yet.") }
+            else if s.tree.is_empty() && s.page < 3 { ("NOT SCANNED", "scan the disk first.") }
+            else if s.page == 1 { ("NOTHING", "no file matches both filters.") }
+            else { ("NOTHING", "nothing found here.") }
+        v.row("t", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            macsweep.theme.stamp(mut v, "w", word, 13.0)
+            macsweep.theme.say(mut v, "r", rest, 13.0, macsweep.theme.MONO, macsweep.theme.soft())
+        }
+        if !busy && s.tree.is_empty() && s.page < 3 { macsweep.theme.press(mut v, "go", "Scan the disk", if s.page == 0 { .Scan } else { .PaletteGo(8) }) }
+    }
+}
+
+fn list(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let w = main_w(s)
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(if s.page == 5 { 52.0 } else { 34.0 }), align: .Center }) { mut v =>
+        if s.page == 5 {
+            let st = v.style(ui.Style { bg: .Some(macsweep.theme.panel()), color: .Some(macsweep.theme.ink()), caret_ink: .Some(macsweep.theme.red()), font: ui.Font.sized(14.0, macsweep.theme.MONO), pad: ui.Insets.xy(14.0, 9.0) })
+            v.field("q", "Search by file name", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: st, font: .Some(ui.Font.sized(14.0, macsweep.theme.MONO)) }, |move t| .Typed(move t))
+            v.spacer("g", .Fixed(12.0), .Fixed(1.0))
+            macsweep.theme.press(mut v, "go", "Search", .Search)
+        } else {
+            let say = ["", "file", "file and its copies", "what it is", "app", "", "folder", "what"][s.page]
+            macsweep.theme.cell(mut v, "a", say, w - 260.0, macsweep.theme.faint(), false)
+            v.space()
+            macsweep.theme.say(mut v, "b", ["", "size", "wasted", "size", "with leftovers", "", "changed by", "size"][s.page], 13.0, macsweep.theme.MONO, macsweep.theme.faint())
+            v.spacer("e", .Fixed(20.0), .Fixed(1.0))
+        }
+    }
+    let line = v.style(ui.Style { bg: .Some(macsweep.theme.rule()) })
+    v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: line })
+    if s.rows.len() == 0 { empty(s, mut v); return }
+    let h = s.list_h()
+    let first = (s.scroll / macsweep.state.ROW).to_u64()
+    let end = std.num.min(s.rows.len(), first + (h / macsweep.state.ROW).to_u64() + 2)
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * macsweep.state.ROW - s.scroll, sticky: .None, count: s.rows.len() }
+    v.stack("rows", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass })
+        v.list("l", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }, at) { mut v =>
+            for i in first..end { row(s, mut v, i, w) }
+        }
+        // Where you are in a long list.
+        let whole = s.rows.len().to_f32() * macsweep.state.ROW
+        if whole > h {
+            let t = std.f32.max(24.0, h * h / whole)
+            let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3a3a3au32, 1.0)) })
+            v.col("thumb", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: w - 3.0, top: (h - t) * s.scroll / (whole - h), right: 0.0, bottom: 0.0 } }) { mut v => v.rect("t", ui.Box { w: .Fixed(3.0), h: .Fixed(t), style: thumb }) }
+        }
+    }
+}
+
+fn row(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, i: u64, full: f32) {
+    let r = s.rows[i]
+    let w = full - 12.0
+    let head = r.what == .Head
+    let on = !r.path.is_empty() && s.picked(r.path)
+    let here = s.cursor == i
+    let bg = if here { macsweep.theme.raised() } else if head { ui.Color.from_rgb(0x111010u32, 1.0) } else { macsweep.theme.ground() }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(macsweep.theme.panel()), clip_children: true })
+    let sub = !head && s.page >= 2 && s.page <= 4
+    let left: f32 = if sub { 26.0 } else { 0.0 }
+    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(macsweep.state.ROW), align: .Center, gap: 12.0, style: st, pad: ui.Insets { left: 8.0 + left, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        let room = w - 16.0 - left
+        if s.page < 6 {
+            if head || s.can_go(r.path) { tick(mut v, "tick", if head { s.head_mark(r.owner) } else if on { 2 } else { 0 }, .Pick(i)) } else { v.spacer("tick", .Fixed(16.0), .Fixed(16.0)) }
+            room -= 28.0
+        }
+        // Sizes on the right, a note before them when there's room, names and places share the rest.
+        let sizes: f32 = 90.0
+        let note: f32 = if room > 520.0 && !(s.page == 5) { if s.page == 6 { 190.0 } else { 110.0 } } else { 0.0 }
+        room -= sizes + 12.0 + (if note > 0.0 { note + 12.0 } else { 0.0 })
+        v.row("open", ui.Box { w: .Fixed(room), h: .Fixed(macsweep.state.ROW), align: .Center, gap: 12.0 }) { mut v =>
+            v.on_click(if head && s.page != 2 { .Fold(i) } else { .Cursor(i) })
+            let arrow = head && s.page != 2
+            let rest = if arrow { room - 26.0 } else { room }
+            if arrow { fold(mut v, r.open) }
+            let a = if r.detail.is_empty() { rest } else { rest * (if head && s.page == 3 { 0.32 } else { 0.42 }) }
+            let ink = if on { macsweep.theme.hot() } else if r.dim && s.page == 7 { macsweep.theme.soft() } else { macsweep.theme.ink() }
+            let nst = v.style(ui.Style { font: ui.Font.sized(13.0, if head { macsweep.theme.BOLD } else { macsweep.theme.MONO }), color: .Some(ink) })
+            v.text_box("n", macsweep.theme.fits(r.name, a, 13.0), .Fixed(a), .Hug, nst)
+            if !r.detail.is_empty() {
+                let dw = rest - a - 12.0
+                let d = if head { macsweep.theme.starts(r.detail, dw) } else { macsweep.theme.fits(r.detail, dw, 13.0) }
+                let dst = v.style(ui.Style { font: ui.Font.sized(13.0, macsweep.theme.MONO), color: .Some(macsweep.theme.faint()) })
+                v.text_box("d", d, .Fixed(dw), .Hug, dst)
+            }
+        }
+        if note > 0.0 {
+            if s.page == 7 && !r.dim { v.row("nb", ui.Box { w: .Fixed(note), justify: .End }) { mut v => macsweep.theme.link(mut v, "back", "put back", .PutBack(r.owner)) } }
+            else { macsweep.theme.cell(mut v, "note", r.note, note, if r.note == "check first" || r.note == "for good" || r.note == "running" { macsweep.theme.warm() } else { macsweep.theme.faint() }, true) }
+        }
+        let size = if s.page == 6 { "${if r.dim { "−" } else { "+" }}${macsweep.text.bytes(r.size)}" } else if r.size == 0 { "" } else { macsweep.text.bytes(r.size) }
+        macsweep.theme.cell(mut v, "size", size, sizes, if s.page == 6 && !r.dim || on { macsweep.theme.hot() } else if head { macsweep.theme.ink() } else { macsweep.theme.soft() }, true)
+    }
+}
+
+// ---- basket ----
+
+fn footer(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let line = v.style(ui.Style { bg: .Some(macsweep.theme.rule()) })
+    v.rect("fl", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(macsweep.state.FOOT - 1.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        let n = s.order.len()
+        let right: f32 = if n > 0 { 300.0 } else { 260.0 }
+        let room = s.w - PAD * 2.0 - right - 14.0
+        if !s.busy.is_empty() {
+            macsweep.theme.stamp(mut v, "job", ["SCANNING", "COMPARING", "LOOKING", "SWEEPING", "PUTTING BACK"][if s.busy == "scan" { 0u64 } else if s.busy == "twins" { 1u64 } else if s.busy == "sweep" { 3u64 } else if s.busy == "back" { 4u64 } else { 2u64 }], 12.0)
+            let part = if s.busy == "scan" { let used = s.total - s.free; if used > 0 { s.goal.to_f32() / used.to_f32() } else { 0.0 } } else if s.goal > 0 { s.done.to_f32() / s.goal.to_f32() } else { 0.0 }
+            if part > 0.0 { macsweep.theme.bar(mut v, "bar", 160.0, 8.0, part, s.grain, s.hatch) }
+            let count = if s.busy == "scan" { "${macsweep.text.count(s.done)} files  " } else { "" }
+            macsweep.theme.cell(mut v, "step", "${count}${s.step}", std.f32.max(80.0, room - 390.0), macsweep.theme.faint(), false)
+            if s.busy != "sweep" && s.busy != "back" { macsweep.theme.link(mut v, "stop", "stop", .Cancel) }
+        } else if !s.notice.is_empty() {
+            macsweep.theme.say(mut v, "notice", macsweep.theme.starts(s.notice, room - 190.0), 13.0, macsweep.theme.MONO, macsweep.theme.warm())
+            if s.notice_undo && s.undo.len() > 0 { macsweep.theme.link(mut v, "undo", "put it back", .PutAllBack) }
+            macsweep.theme.link(mut v, "ok", "ok", .Dismiss)
+        } else {
+            let hint = if s.page == 0 { "↑↓ move   ↵ open   ⌫ up   a choose   space look   r show in Finder" } else if s.page == 5 { "↑↓ move   ↵ search   ⌘1–8 pages" } else if s.page >= 6 { "j k move   space look   r show in Finder" } else { "j k move   a choose   space look   r show in Finder" }
+            macsweep.theme.say(mut v, "hint", macsweep.theme.starts(hint, room), 13.0, macsweep.theme.MONO, ui.Color.from_rgb(0x747474u32, 1.0))
+        }
+        v.space()
+        if n > 0 {
+            macsweep.theme.say(mut v, "sum", "${n} chosen", 13.0, macsweep.theme.MONO, macsweep.theme.soft())
+            macsweep.theme.press(mut v, "sweep", "Sweep ${macsweep.text.bytes(s.basket_size())}", .Basket)
+        } else { macsweep.theme.say(mut v, "none", "nothing chosen", 13.0, macsweep.theme.MONO, ui.Color.from_rgb(0x747474u32, 1.0)) }
+    }
+}
+
+fn veil(mut v: ui.View<macsweep.state.Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 0.72)), overlay: true }) }
+
+fn sheet(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let w: f32 = std.f32.min(640.0, s.w - 80.0)
+    let card = v.style(ui.Style { bg: .Some(macsweep.theme.panel()), border_w: 1.0, border: .Some(macsweep.theme.rule()), overlay: true, clip_children: true })
+    let forever: u64 = 0
+    for p in s.order { if macsweep.sweep.may_delete(p, s.home) { forever += 1 } }
+    let lost = s.lost_copies()
+    let bg = veil(mut v)
+    v.col("veil", ui.Box { w: .Fill, h: .Fill, style: bg, align: .Center, justify: .Center }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(w), gap: 14.0, style: card, pad: ui.Insets.all(26.0) }) { mut v =>
+            let iw = w - 52.0
+            v.row("t", ui.Box { w: .Fixed(iw), gap: 10.0, align: .Center }) { mut v =>
+                macsweep.theme.say(mut v, "t", "SWEEP", 19.0, macsweep.theme.COND, macsweep.theme.ink())
+                macsweep.theme.stamp(mut v, "s", macsweep.text.bytes(s.basket_size()), 14.0)
+                v.space()
+                macsweep.theme.link(mut v, "clear", "clear all", .ClearBasket)
+            }
+            let say = if forever == s.order.len() { "these are in the Trash already. sweeping deletes them for good." }
+                else if forever > 0 { "${forever} of these are in the Trash already and will be deleted for good. the rest move to the Trash." }
+                else { "everything moves to the Trash. you can put it back until you empty it." }
+            wrap(mut v, "w", say, iw, if forever > 0 { macsweep.theme.warm() } else { macsweep.theme.soft() })
+            if lost > 0 { wrap(mut v, "lost", "careful: this takes every copy of ${lost} duplicated ${if lost == 1 { "file" } else { "files" }}.", iw, macsweep.theme.warm()) }
+            let most: u64 = std.num.min(10, ((s.h - 330.0) / 26.0).to_u64())
+            v.col("items", ui.Box { w: .Fixed(iw) }) { mut v =>
+                for i in 0..std.num.min(most, s.order.len()) {
+                    let p = s.order[i]
+                    v.row_ix(i, ui.Box { w: .Fixed(iw), h: .Fixed(26.0), align: .Center, gap: 10.0 }) { mut v =>
+                        macsweep.theme.link(mut v, "x", "×", .Drop(p.clone()))
+                        macsweep.theme.cell(mut v, "p", if macsweep.rules.within(p, s.home) { "~${p[s.home.len()..p.len()]}" } else { p.clone() }, iw - 28.0 - 90.0, macsweep.theme.ink(), false)
+                        macsweep.theme.cell(mut v, "s", macsweep.text.bytes(s.basket.lookup(p) ?? 0), 80.0, macsweep.theme.soft(), true)
+                    }
+                }
+            }
+            if s.order.len() > most { macsweep.theme.say(mut v, "more", "and ${macsweep.text.count(s.order.len() - most)} more", 13.0, macsweep.theme.MONO, macsweep.theme.faint()) }
+            v.row("b", ui.Box { w: .Fixed(iw), gap: 10.0, justify: .End }) { mut v =>
+                macsweep.theme.quiet(mut v, "no", "Keep it all", .Close)
+                macsweep.theme.press(mut v, "yes", if forever == s.order.len() { "Delete for good  ⌘↵" } else { "Sweep  ⌘↵" }, .Sweep)
+            }
+        }
+    }
+}
+
+fn palette(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
+    let card = v.style(ui.Style { bg: .Some(macsweep.theme.panel()), border_w: 1.0, border: .Some(macsweep.theme.rule()), overlay: true, clip_children: true })
+    let bg = veil(mut v)
+    v.col("pveil", ui.Box { w: .Fill, h: .Fill, style: bg, align: .Center, pad: ui.Insets { left: 0.0, top: 110.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("pal", ui.Box { w: .Fixed(520.0), style: card, pad: ui.Insets.all(10.0) }) { mut v =>
+            let st = v.style(ui.Style { color: .Some(macsweep.theme.ink()), caret_ink: .Some(macsweep.theme.red()), font: ui.Font.sized(15.0, macsweep.theme.MONO), pad: ui.Insets.xy(10.0, 9.0) })
+            v.field("pq", "What do you want to do?", s.ptext, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: st, font: .Some(ui.Font.sized(15.0, macsweep.theme.MONO)) }, |move t| .PaletteTyped(move t))
+            let m = s.matches()
+            for i in 0..m.len() {
+                let on = s.pat == i
+                let c = m[i]
+                let rst = v.style(ui.Style { bg: .Some(if on { macsweep.theme.red() } else { macsweep.theme.panel() }), hover_bg: .Some(if on { macsweep.theme.red() } else { macsweep.theme.raised() }) })
+                v.row_ix(i, ui.Box { w: .Fixed(500.0), h: .Fixed(30.0), align: .Center, style: rst, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.on_click(.PaletteGo(c))
+                    macsweep.theme.say(mut v, "c", macsweep.state.COMMANDS[c], 13.0, if on { macsweep.theme.BOLD } else { macsweep.theme.MONO }, if on { macsweep.theme.ground() } else { macsweep.theme.ink() })
+                }
+            }
+            if m.len() == 0 { v.row("nope", ui.Box { w: .Fixed(500.0), h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => macsweep.theme.say(mut v, "c", "no command matches.", 13.0, macsweep.theme.MONO, macsweep.theme.faint()) } }
+        }
+    }
+}

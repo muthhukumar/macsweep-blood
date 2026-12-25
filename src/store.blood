@@ -1,0 +1,50 @@
+/// Files the engine writes and the window reads, all in one folder.
+namespace macsweep.store
+
+pub fn dir(home: str) -> str { "${home}/Library/Application Support/MacSweep Blood" }
+pub fn file(home: str, name: str) -> str { "${dir(home)}/${name}" }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// Writes through a temporary file, so a crash never leaves half a result.
+pub fn save(home: str, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir(home))?
+        std.sys.Fs.write_atomic(file(home, name), bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    [e.name.clone() for e in list if e.name != ".DS_Store" && e.name != ".localized" && e.name != "." && e.name != ".."]
+}
+
+/// Runs a program and returns what it printed, or "" when it could not run.
+pub fn output(program: str, args: [str], seconds: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1000000000)
+    try { std.sys.Process.run_status(cmd)?.stdout.clone() } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Used blocks of one file or a whole folder.
+pub fn size_of(path: str, home: str) -> u64 needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock } {
+    let is_dir = try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => return 0 }
+    if is_dir {
+        let t = macsweep.scan.run(path, home, |_p, _at| {})
+        return if t.is_empty() { 0 } else { t.nodes[0].size }
+    }
+    try {
+        let up = std.os.DirFd.open_dir(macsweep.rules.parent(path))?
+        defer std.os.DirFd.close_quiet(move up)
+        let blocks = std.sys.stat_blocks(std.os.DirFd.fstatat(up, macsweep.rules.leaf(path), 0x20)?)
+        if blocks > 0 { blocks.to_u64() * 512 } else { 0 }
+    } catch { std.os.Errno { .. } => 0 }
+}

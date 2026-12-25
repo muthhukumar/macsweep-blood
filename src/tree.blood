@@ -1,0 +1,180 @@
+/// The scanned tree as flat rows. Parents always come before their children, largest child first.
+namespace macsweep.tree
+
+pub const NONE: u32 = 0xffff_ffffu32
+pub const KEEP: u64 = 1048576
+
+@derive(Copy, Eq) pub enum Kind { Dir, File, Rest }
+
+/// Why a folder can be rebuilt.
+@derive(Copy, Eq) pub enum Tag { None, Build, Cache }
+
+pub struct Node {
+    pub parent: u32
+    pub kind: Kind
+    pub tag: Tag
+    pub size: u64
+    pub logical: u64
+    pub count: u64
+    pub mtime: i64
+    pub ino: u64
+    /// Bytes below here that tools and apps rebuild by themselves.
+    pub regen: u64
+    pub name: str
+    pub gone: bool = false
+}
+
+pub struct Tree {
+    pub root: str = ""
+    pub at: i64 = 0
+    pub ms: u64 = 0
+    pub denied: u64 = 0
+    pub nodes: Vec<Node> = []
+    pub kids: Vec<Vec<u32>> = []
+}
+
+pub fn Tree.is_empty(t: Tree) -> bool { t.nodes.len() == 0 }
+
+pub fn Tree.path(t: Tree, id: u32) -> str {
+    let parts: Vec<u32> = []
+    let cur = id
+    while cur != 0u32 && cur != NONE {
+        if t.nodes[cur.to_u64()].kind != .Rest { parts.push(cur) }
+        cur = t.nodes[cur.to_u64()].parent
+    }
+    let out = if t.root == "/" { "" } else { t.root.clone() }
+    let i = parts.len()
+    while i > 0 { i -= 1; out.push("/"); out.push(t.nodes[parts[i].to_u64()].name) }
+    if out.is_empty() { "/" } else { out }
+}
+
+pub fn Tree.find(t: Tree, path: str) -> Option<u32> {
+    if t.is_empty() { return .None }
+    if path == t.root { return .Some(0u32) }
+    let base = if t.root == "/" { "/" } else { "${t.root}/" }
+    if !path.starts_with(base) { return .None }
+    let cur = 0u32
+    let below = path[base.len()..path.len()].clone()
+    for part in below.split("/") {
+        let next = NONE
+        for k in t.kids[cur.to_u64()] {
+            let n = t.nodes[k.to_u64()]
+            if n.kind != .Rest && n.name == part { next = k; break }
+        }
+        if next == NONE { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+/// Takes a removed item out of the tree and out of every folder above it.
+pub fn Tree.remove(mut t: Tree, id: u32) {
+    if id == 0u32 || t.nodes[id.to_u64()].gone { return }
+    let size = t.nodes[id.to_u64()].size
+    let count = t.nodes[id.to_u64()].count
+    let regen = t.nodes[id.to_u64()].regen
+    t.nodes[id.to_u64()].gone = true
+    let up = t.nodes[id.to_u64()].parent
+    let keep: Vec<u32> = [k for k in t.kids[up.to_u64()] if k != id]
+    t.kids[up.to_u64()] = move keep
+    let cur = up
+    while cur != NONE {
+        let i = cur.to_u64()
+        t.nodes[i].size -= std.num.min(size, t.nodes[i].size)
+        t.nodes[i].count -= std.num.min(count, t.nodes[i].count)
+        t.nodes[i].regen -= std.num.min(regen, t.nodes[i].regen)
+        cur = t.nodes[i].parent
+    }
+}
+
+/// Is this node, or a folder above it, already removed?
+pub fn Tree.alive(t: Tree, id: u32) -> bool {
+    let cur = id
+    while cur != NONE {
+        if t.nodes[cur.to_u64()].gone { return false }
+        cur = t.nodes[cur.to_u64()].parent
+    }
+    true
+}
+
+pub fn escape(s: str) -> str { s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+
+pub fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92u8 && i + 1 < s.len() {
+            let d = s.byte(i + 1)
+            b.push_byte(if d == 110u8 { 10u8 } else if d == 116u8 { 9u8 } else { d })
+            i += 2
+        } else { b.push_byte(c); i += 1 }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn int(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+pub fn Tree.write(t: Tree) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(t.nodes.len() * 64 + 256)
+    b.push_str("macsweep1\t${t.at}\t${t.ms}\t${t.denied}\t${escape(t.root)}\t${t.nodes.len()}\n")
+    for n in t.nodes {
+        let kind = match n.kind { .Dir => 0u64, .File => 1u64, .Rest => 2u64 }
+        let tag = match n.tag { .None => 0u64, .Build => 1u64, .Cache => 2u64 }
+        b.push_u64(n.parent.to_u64()); b.push_byte(9u8)
+        b.push_u64(kind); b.push_byte(9u8)
+        b.push_u64(tag); b.push_byte(9u8)
+        b.push_u64(n.size); b.push_byte(9u8)
+        b.push_u64(n.logical); b.push_byte(9u8)
+        b.push_u64(n.count); b.push_byte(9u8)
+        b.push_i64(n.mtime); b.push_byte(9u8)
+        b.push_u64(n.ino); b.push_byte(9u8)
+        b.push_u64(n.regen); b.push_byte(9u8)
+        b.push_str(escape(n.name)); b.push_byte(10u8)
+    }
+    b
+}
+
+/// Largest child first.
+pub fn Tree.sort_kids(mut t: Tree) {
+    for i in 0..t.kids.len() {
+        let order: Vec<u32> = t.kids[i].clone()
+        order.sort_by(|a, b| t.nodes[b.to_u64()].size.cmp(t.nodes[a.to_u64()].size))
+        t.kids[i] = move order
+    }
+}
+
+/// An empty tree when the text isn't a complete scan.
+pub fn parse(text: str) -> Tree {
+    if !text.ends_with("\n") { return Tree {} }
+    let t = Tree {}
+    let first = true
+    let want: u64 = 0
+    for line in text.lines() {
+        let f = line.split("\t")
+        if first {
+            if f.len() != 6 || f[0] != "macsweep1" { return Tree {} }
+            t.at = int(f[1]); t.ms = num(f[2]); t.denied = num(f[3]); t.root = unescape(f[4])
+            want = num(f[5])
+            first = false
+            continue
+        }
+        if f.len() != 10 { return Tree {} }
+        let id = t.nodes.len()
+        let parent = num(f[0])
+        if id > 0 && parent >= id { return Tree {} }
+        t.nodes.push(Node {
+            parent: if id == 0 { NONE } else { parent.to_u32() }
+            kind: if f[1] == "0" { .Dir } else if f[1] == "1" { .File } else { .Rest }
+            tag: if f[2] == "1" { .Build } else if f[2] == "2" { .Cache } else { .None }
+            size: num(f[3]), logical: num(f[4]), count: num(f[5]), mtime: int(f[6]), ino: num(f[7]), regen: num(f[8])
+            name: unescape(f[9])
+        })
+        t.kids.push([])
+        if id > 0 { t.kids[parent].push(id.to_u32()) }
+    }
+    t.sort_kids()
+    if t.nodes.len() == want { t } else { Tree {} }
+}

@@ -1,0 +1,76 @@
+/// Numbers and dates as people read them.
+namespace macsweep.text
+
+/// Finder's units: 1 KB is 1000 bytes.
+pub fn bytes(n: u64) -> str {
+    if n < 1000 { return "${n} B" }
+    let unit: u64 = 1000
+    let names = ["KB", "MB", "GB", "TB"]
+    let i: u64 = 0
+    while n >= unit * 1000 && i < 3 { unit *= 1000; i += 1 }
+    let whole = n / unit
+    let tenth = (n % unit) * 10 / unit
+    if whole >= 100 || i == 0 { "${whole} ${names[i]}" } else { "${whole}.${tenth} ${names[i]}" }
+}
+
+/// 1234567 → 1,234,567
+pub fn count(n: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn ago(then: i64, now: i64) -> str {
+    if then <= 0 { return "unknown" }
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { "just now" }
+    else if s < 3600 { "${s / 60} min ago" }
+    else if s < 86400 { "${s / 3600} h ago" }
+    else if s < 86400 * 60 { "${s / 86400} d ago" }
+    else if s < 86400 * 730 { "${s / (86400 * 30)} mo ago" }
+    else { "${s / (86400 * 365)} y ago" }
+}
+
+/// Keeps both ends of a long path: `/Users/me/…/deep/file.txt`.
+pub fn middle(s: str, max: u64) -> str {
+    let c: Vec<std.text.Char> = []
+    for ch in s.chars() { c.push(ch) }
+    if c.len() <= max || max < 8 { return s.clone() }
+    let head = max / 3
+    let tail = max - head - 1
+    let out = ""
+    for i in 0..head { out.push_char(c[i]) }
+    out.push("…")
+    for i in c.len() - tail..c.len() { out.push_char(c[i]) }
+    out
+}
+
+/// "Part of macOS" → "part of macOS", to follow a colon.
+pub fn lower_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    "${macsweep.rules.lower(s[0..1].clone())}${s[1..s.len()]}"
+}
+
+pub fn upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let c = s.byte(i); b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }) }
+    b.to_str() ?? ""
+}
+
+pub fn chars(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+
+/// Keeps the start of a sentence.
+pub fn cut(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let len: u64 = 0
+    for _ in s.chars() { len += 1 }
+    if len <= max { return s.clone() }
+    for ch in s.chars() { if n + 1 >= max { break }; out.push_char(ch); n += 1 }
+    out.push("…")
+    out
+}

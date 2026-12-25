@@ -1,0 +1,46 @@
+/// Squarified treemap layout: boxes whose areas match their sizes, kept as square as possible.
+namespace macsweep.squarify
+
+@derive(Copy) pub struct Cell { pub ix: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+priv fn worst(sum: f32, lo: f32, hi: f32, side: f32) -> f32 {
+    let a = side * side * hi / (sum * sum)
+    let b = sum * sum / (side * side * lo)
+    if a > b { a } else { b }
+}
+
+/// `sizes` must run from largest to smallest; zeroes are skipped.
+pub fn lay(sizes: [f32], x0: f32, y0: f32, w0: f32, h0: f32) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let total: f32 = 0.0
+    for s in sizes { total += s }
+    if total <= 0.0 || w0 <= 1.0 || h0 <= 1.0 { return out }
+    let k = w0 * h0 / total
+    let (x, y, w, h) = (x0, y0, w0, h0)
+    let i: u64 = 0
+    while i < sizes.len() && sizes[i] > 0.0 && w > 0.5 && h > 0.5 {
+        let side = if w < h { w } else { h }
+        // Grow the strip while its boxes get squarer.
+        let sum = sizes[i] * k
+        let hi = sum
+        let lo = sum
+        let end = i + 1
+        while end < sizes.len() && sizes[end] > 0.0 {
+            let a = sizes[end] * k
+            if worst(sum + a, a, hi, side) > worst(sum, lo, hi, side) { break }
+            sum += a
+            lo = a
+            end += 1
+        }
+        let thick = sum / side
+        let at: f32 = 0.0
+        for j in i..end {
+            let len = sizes[j] * k / thick
+            out.push(if w < h { Cell { ix: j, x: x + at, y, w: len, h: thick } } else { Cell { ix: j, x, y: y + at, w: thick, h: len } })
+            at += len
+        }
+        if w < h { y += thick; h -= thick } else { x += thick; w -= thick }
+        i = end
+    }
+    out
+}

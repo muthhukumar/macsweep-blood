@@ -1,0 +1,194 @@
+/// The look of blood-lang.org: near-black ground, one red, stamped words, grain and hatching.
+namespace macsweep.theme
+
+pub const DISPLAY: u8 = 16u8
+pub const MONO: u8 = 17u8
+pub const BOLD: u8 = 18u8
+pub const COND: u8 = 19u8
+
+pub fn ground() -> ui.Color { ui.Color.from_rgb(0x0a0a0au32, 1.0) }
+pub fn panel() -> ui.Color { ui.Color.from_rgb(0x141312u32, 1.0) }
+pub fn raised() -> ui.Color { ui.Color.from_rgb(0x1c1b1au32, 1.0) }
+pub fn rule() -> ui.Color { ui.Color.from_rgb(0x262626u32, 1.0) }
+pub fn red() -> ui.Color { ui.Color.from_rgb(0xdc1f3au32, 1.0) }
+pub fn hot() -> ui.Color { ui.Color.from_rgb(0xf4475fu32, 1.0) }
+pub fn ink() -> ui.Color { ui.Color.from_rgb(0xf2f2f2u32, 1.0) }
+pub fn soft() -> ui.Color { ui.Color.from_rgb(0xa2a2a2u32, 1.0) }
+pub fn faint() -> ui.Color { ui.Color.from_rgb(0x8a8a8au32, 1.0) }
+pub fn warm() -> ui.Color { ui.Color.from_rgb(0xffe6a3u32, 1.0) }
+
+/// Every OpenMono character is 0.6 em wide, the condensed cut 0.525.
+pub fn fits(s: str, w: f32, pt: f32) -> str {
+    let n = ((w - 4.0) / (pt * 0.6)).to_u64()
+    if macsweep.text.chars(s) <= n { return s.clone() }
+    // The ellipsis is wider than a letter; two characters less keep the line from wrapping.
+    macsweep.text.middle(s, if n < 10 { 8 } else { n - 2 })
+}
+
+/// Like `fits`, but keeps the start of a sentence.
+pub fn starts(s: str, w: f32) -> str {
+    let n = ((w - 4.0) / 7.8).to_u64()
+    if macsweep.text.chars(s) <= n { s.clone() } else { macsweep.text.cut(s, if n < 10 { 8 } else { n - 2 }) }
+}
+
+pub fn ink_style(pt: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) } }
+
+pub fn say<Msg>(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    let st = v.style(ink_style(pt, face, color))
+    v.text(key, text, st)
+}
+
+/// One line in a fixed width, cut in the middle when it's too long.
+pub fn cell<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color, right: bool) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, MONO), color: .Some(color), text_align: .Some(if right { .Right } else { .Left }) })
+    v.text_box(key, fits(text, w, 13.0), .Fixed(w), .Hug, st)
+}
+
+/// A cheap repeatable "random" number.
+pub fn noise(x: u64, y: u64) -> u64 {
+    let h = std.u64.wrapping_add(std.u64.wrapping_mul(x, 374761393), std.u64.wrapping_mul(y, 668265263))
+    let m = std.u64.wrapping_mul(h ^ (h >> 13), 1274126177)
+    (m ^ (m >> 16)) & 255
+}
+
+/// Bites taken out of a red block's edges, like a worn rubber stamp.
+priv fn wear(mut c: ui.canvas.Ctx, w: f32, h: f32, seed: u64) {
+    let g = ground()
+    for i in 0..9 {
+        let n = noise(i, seed)
+        let x = w * (i.to_f32() + 0.2) / 9.0
+        let len = 4.0 + (n % 7).to_f32()
+        let d = 0.8 + (n % 3).to_f32() * 0.6
+        let top = n % 2 == 0
+        let y = if top { 0.0 } else { h }
+        let to = if top { d } else { h - d }
+        c.tri_solid(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + len, y), ui.canvas.Pt.new(x + len * 0.6, to), g, 0u32)
+    }
+    for i in 0..3 {
+        let n = noise(i + 20, seed)
+        let y = h * i.to_f32() / 3.0
+        c.tri_solid(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(0.0, y + 5.0), ui.canvas.Pt.new(1.0 + (n % 2).to_f32(), y + 3.0), g, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(w, y + 2.0), ui.canvas.Pt.new(w, y + 7.0), ui.canvas.Pt.new(w - 1.0 - (n % 3).to_f32(), y + 4.0), g, 0u32)
+    }
+}
+
+/// A word stamped in red.
+pub fn stamp<Msg>(mut v: ui.View<Msg>, key: str, text: str, pt: f32) {
+    let w = v.measure_text(text, ui.Font.sized(pt, BOLD)) + 12.0
+    let h = pt * 1.45
+    let bg = v.style(ui.Style { bg: .Some(red()) })
+    let st = v.style(ui.Style { font: ui.Font.sized(pt, BOLD), color: .Some(ground()), text_align: .Some(.Center) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: bg }) { mut v =>
+        v.canvas("wear", ui.Size { w, h }) { mut c, _ => wear(mut c, w, h, text.len()) }
+        v.row("in", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center }) { mut v => v.text_box("t", text, .Fill, .Hug, st) }
+    }
+}
+
+/// A red brush line under the chosen tab, a thin rule under the others.
+pub fn marker<Msg>(mut v: ui.View<Msg>, key: str, w: f32, on: bool) {
+    v.canvas(key, ui.Size { w, h: 5.0 }) { mut c, _ =>
+        if on {
+            for i in 0..8 {
+                let n = noise(i, w.to_u64())
+                let x = w * i.to_f32() / 8.0
+                let y = 1.5 + (n % 3).to_f32() * 0.35
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w / 8.0 + 0.5, y), ui.canvas.StrokeStyle { width: 2.0 + (n % 2).to_f32() * 0.8, ink: red() })
+            }
+        } else { c.line(ui.canvas.Pt.new(0.0, 1.5), ui.canvas.Pt.new(w, 1.5), ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x4a4a4au32, 1.0) }) }
+    }
+}
+
+/// Grainy red over a hatched track.
+pub fn bar<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, part: f32, grain: ui.ImageId, hatch: ui.ImageId) {
+    let p = if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part }
+    let clip = v.style(ui.Style { clip_children: true })
+    let fill = v.style(ui.Style { clip_children: true, bg: .Some(red()) })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        if !hatch.is_none() { v.image("hatch", ui.Size { w: 1600.0, h: 40.0 }, hatch) }
+        if p > 0.0 {
+            v.stack("fill", ui.Box { w: .Fixed(if p * w < 2.0 { 2.0 } else { p * w }), h: .Fixed(h), style: fill }) { mut v =>
+                if !grain.is_none() { v.image("grain", ui.Size { w: 1600.0, h: 40.0 }, grain) }
+            }
+        }
+    }
+}
+
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, MONO), color: .Some(red()), hover_color: .Some(hot()), pressed_color: .Some(ink()), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.button_box(key, text, .Hug, .Fixed(22.0), st, move msg)
+}
+
+/// The one loud button on a page.
+pub fn press<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, BOLD), color: .Some(ground()), bg: .Some(red()), hover_bg: .Some(hot()), pressed_bg: .Some(ink())
+        pad: ui.Insets.xy(14.0, 7.0), text_align: .Some(.Center)
+    })
+    v.button_box(key, text, .Hug, .Fixed(32.0), st, move msg)
+}
+
+pub fn quiet<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, MONO), color: .Some(soft()), hover_color: .Some(ink()), border_w: 1.0, border: .Some(rule()), hover_border: .Some(faint())
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(12.0, 7.0), text_align: .Some(.Center)
+    })
+    v.button_box(key, text, .Hug, .Fixed(32.0), st, move msg)
+}
+
+// ---- pictures, drawn once at start ----
+
+priv fn px(mut b: Vec<u8>, r: u64, g: u64, bl: u64, a: u64) { b.push(r.to_u8()); b.push(g.to_u8()); b.push(bl.to_u8()); b.push(a.to_u8()) }
+
+/// 1600×40 of worn red ink.
+pub fn grain_px() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for y in 0..40 { for x in 0..1600 {
+        // Large soft patches decide how many specks of ground show through.
+        let patch = (noise(x / 24, y / 10) + noise(x / 9, y / 5)) / 2
+        if noise(x, y + 1000) < patch / 6 { px(mut b, 120, 14, 30, 255) } else { px(mut b, 220, 31, 58, 255) }
+    } }
+    b
+}
+
+/// 1600×40 of thin diagonal lines.
+pub fn hatch_px() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for y in 0..40 { for x in 0..1600 { px(mut b, 120, 120, 120, if (x + y) % 5 == 0 { 150 } else { 0 }) } }
+    b
+}
+
+pub const MOON: u64 = 420
+const BAYER: [u64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+const CRATERS: [(f32, f32, f32); 9] = [
+    (-0.35, -0.30, 0.17), (0.30, -0.48, 0.10), (0.10, 0.12, 0.13), (-0.48, 0.28, 0.12), (0.45, 0.22, 0.16), (-0.08, 0.58, 0.11), (0.02, -0.68, 0.07), (0.62, -0.18, 0.08), (-0.68, -0.02, 0.07),
+]
+
+/// The disk as a moon in printed dots. What's used has filled with blood from the bottom.
+pub fn moon_px(used: f32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let mid = MOON.to_f32() / 2.0
+    let level = 1.0 - 2.0 * used
+    for py in 0..MOON { for qx in 0..MOON {
+        // Two texels per dot.
+        let (cx, cy) = (qx / 2, py / 2)
+        let x = (cx.to_f32() * 2.0 + 1.0 - mid) / (mid - 6.0)
+        let y = (cy.to_f32() * 2.0 + 1.0 - mid) / (mid - 6.0)
+        let r2 = x * x + y * y
+        if r2 > 1.0 { px(mut b, 0, 0, 0, 0); continue }
+        let z = std.f32.sqrt(1.0 - r2)
+        let light = 0.16 + 0.80 * std.f32.max(0.0, -0.45 * x - 0.45 * y + 0.77 * z)
+        for (kx, ky, kr) in CRATERS {
+            let (dx, dy) = ((x - kx) / kr, (y - ky) / kr)
+            let d = dx * dx + dy * dy
+            if d < 1.0 { light -= 0.20 - 0.22 * (dx + dy) * d } else if d < 1.35 { light += 0.10 }
+        }
+        light += (noise(cx / 7, cy / 7).to_f32() / 255.0 - 0.5) * 0.12
+        let cut = (BAYER[(cy % 4) * 4 + cx % 4].to_f32() + 0.5) / 16.0
+        let wave = level + 0.03 * std.f32.sin(x * 9.0)
+        let wet = y > wave
+        if wet && y < wave + 0.03 { px(mut b, 244, 71, 95, 255) }
+        else if light > cut { if wet { px(mut b, 220, 31, 58, 255) } else { px(mut b, 226, 220, 212, 255) } }
+        else if wet { px(mut b, 62, 12, 22, 255) } else { px(mut b, 24, 23, 22, 255) }
+    } }
+    b
+}

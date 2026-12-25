@@ -1,0 +1,88 @@
+/// What grew and what shrank since an earlier scan.
+namespace macsweep.trends
+
+pub const FLOOR: u64 = 5242880
+const DEPTH: u64 = 4
+
+pub struct Snap { pub at: i64, pub root: str, pub total: u64, pub sizes: Map<str, u64> }
+pub struct Change { pub path: str, pub before: u64, pub after: u64 }
+
+pub fn Change.grew(c: Change) -> bool { c.after > c.before }
+pub fn Change.by(c: Change) -> u64 { if c.after > c.before { c.after - c.before } else { c.before - c.after } }
+
+/// The folders worth remembering: at least 5 MB and not too deep.
+pub fn capture(t: macsweep.tree.Tree) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if t.is_empty() { return b }
+    b.push_str("S\t${t.at}\t${t.nodes[0].size}\t${macsweep.tree.escape(t.root)}\n")
+    let level: Vec<(u32, u64)> = [(0u32, 0)]
+    let i: u64 = 0
+    while i < level.len() {
+        let (id, depth) = level[i]
+        i += 1
+        for k in t.kids[id.to_u64()] {
+            let n = t.nodes[k.to_u64()]
+            if n.kind == .Dir && n.size >= FLOOR {
+                b.push_str("${n.size}\t${macsweep.tree.escape(t.path(k))}\n")
+                if depth + 1 < DEPTH { level.push((k, depth + 1)) }
+            }
+        }
+    }
+    b
+}
+
+pub fn parse(text: str) -> Snap {
+    let s = Snap { at: 0, root: "", total: 0, sizes: Map.new() }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 4 && f[0] == "S" { s.at = std.num.parse_i64(f[1]) ?? 0; s.total = std.num.parse_u64(f[2]) ?? 0; s.root = macsweep.tree.unescape(f[3]) }
+        else if f.len() == 2 { s.sizes.insert(macsweep.tree.unescape(f[1]), std.num.parse_u64(f[0]) ?? 0) }
+    }
+    s
+}
+
+/// Biggest change first. A folder is left out when one folder inside it explains 90% of its change.
+pub fn compare(old: Snap, new: Snap) -> Vec<Change> {
+    let all: Vec<Change> = []
+    new.sizes.for_each(|k, v| {
+        let was = old.sizes.lookup(k) ?? 0
+        let d = if v > was { v - was } else { was - v }
+        if d >= FLOOR { all.push(Change { path: k.clone(), before: was, after: v }) }
+    })
+    old.sizes.for_each(|k, v| {
+        if !new.sizes.contains(k) && v >= FLOOR { all.push(Change { path: k.clone(), before: v, after: 0 }) }
+    })
+    // The biggest same-direction change directly inside each folder.
+    let inside: Map<str, u64> = Map.new()
+    for c in all {
+        let key = "${c.grew()}${macsweep.rules.parent(c.path)}"
+        if (inside.lookup(key) ?? 0) < c.by() { inside.insert(key, c.by()) }
+    }
+    let out: Vec<Change> = []
+    for c in move all {
+        let child = inside.lookup("${c.grew()}${c.path}") ?? 0
+        if child * 10 < c.by() * 9 { out.push(move c) }
+    }
+    out.sort_by(|a, b| b.by().cmp(a.by()))
+    out
+}
+
+/// One file per scanned folder and time; the 30 newest stay.
+pub fn remember(home: str, t: macsweep.tree.Tree) needs { std.sys.Fs } {
+    let h = std.hash.fnv1a(std.bytes.of_str(t.root))
+    let _ = macsweep.store.save(home, "trend-${h}-${t.at}.tsv", capture(t).view_of())
+    let mine = files(home, t.root)
+    let i: u64 = 0
+    while i + 30 < mine.len() {
+        try { std.sys.Fs.remove(macsweep.store.file(home, mine[i]))? } catch { std.sys.IoError { .. } => {} }
+        i += 1
+    }
+}
+
+/// Snapshot file names of one root, oldest first (the time has the same number of digits).
+pub fn files(home: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let prefix = "trend-${std.hash.fnv1a(std.bytes.of_str(root))}-"
+    let out: Vec<str> = [n.clone() for n in macsweep.store.names(macsweep.store.dir(home)) if n.starts_with(prefix)]
+    out.sort()
+    out
+}

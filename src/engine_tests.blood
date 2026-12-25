@@ -1,0 +1,106 @@
+namespace macsweep
+
+const H: str = "/Users/me"
+
+priv fn node(parent: u32, kind: macsweep.tree.Kind, size: u64, name: str) -> macsweep.tree.Node {
+    macsweep.tree.Node { parent, kind, tag: .None, size, logical: size, count: if kind == .Dir { 0 } else { 1 }, mtime: 0, ino: 0, regen: 0, name: name.clone() }
+}
+
+priv fn own(f: str, e: str) -> bool { macsweep.apps.owns("com.foo.bar", "Bar Tool", f, e) }
+priv fn copy(s: u64) -> macsweep.twins.Copy { macsweep.twins.Copy { path: "/x", mtime: 0, storage: s } }
+
+/// /r with a (big 5 MB, tiny folder) and b (9 MB).
+priv fn sample() -> macsweep.tree.Tree {
+    let t = macsweep.scan.finish([
+        node(macsweep.tree.NONE, .Dir, 0, "r"), node(0u32, .Dir, 0, "a"), node(0u32, .File, 9000000, "b"),
+        node(1u32, .File, 5000000, "big\tname"), node(1u32, .Dir, 0, "tiny"), node(4u32, .Rest, 700, ""),
+    ])
+    t.root = "/r"
+    t
+}
+
+test "sizes add up, small folders fold away and children sort by size" {
+    let t = sample()
+    assert t.nodes[0].size == 14000700
+    assert t.path(t.kids[0][0]) == "/r/b"
+    let a = t.find("/r/a") ?? 0u32
+    assert t.nodes[a.to_u64()].size == 5000700
+    assert t.find("/r/a/tiny").is_none()
+    assert t.nodes[t.kids[a.to_u64()][1].to_u64()].kind == .Rest
+}
+
+test "a tree survives being saved, and damage gives an empty tree" {
+    let t = sample()
+    let text = t.write().to_str() ?? ""
+    let u = macsweep.tree.parse(text)
+    assert u.nodes.len() == t.nodes.len()
+    assert u.find("/r/a/big\tname").is_some()
+    assert macsweep.tree.parse(text[0..text.len() - 6].clone()).is_empty()
+    assert macsweep.tree.parse("").is_empty()
+}
+
+test "removing updates every folder above, once" {
+    let t = sample()
+    let id = t.find("/r/a/big\tname") ?? 0u32
+    t.remove(id)
+    t.remove(id)
+    assert t.nodes[0].size == 9000700
+    assert t.find("/r/a/big\tname").is_none()
+    assert !t.alive(id)
+}
+
+test "the permanent delete rule only covers direct children of the Trash" {
+    assert macsweep.sweep.may_delete("/Users/me/.Trash/x", H)
+    for p in ["/Users/me/.Trash", "/Users/me/.Trash/", "/Users/me/.Trash/link/x", "/Users/me/.Trash/..", "/Users/me/.Trash/../Documents", "/Users/me/Documents/x", "/Users/you/.Trash/x"] {
+        assert !macsweep.sweep.may_delete(p, H)
+    }
+}
+
+test "nested and repeated paths go once" {
+    let o = macsweep.sweep.outermost(["/a/b/c", "/a/b", "/a/b", "/a/bc", "/System/Volumes/Data/a/b/d"])
+    assert o.len() == 2
+    assert o[0] == "/a/b" && o[1] == "/a/bc"
+}
+
+test "leftovers match whole ids only" {
+    assert own("Preferences", "com.foo.bar.plist")
+    assert own("Group Containers", "ABC123.com.foo.bar")
+    assert own("Application Support", "Bar Tool")
+    assert !own("Caches", "com.foo.barista")
+    assert !own("Preferences", "com.foo.barista.plist")
+    assert !own("Group Containers", "ABC123.com.foo.bar2")
+    assert !own("Containers", "Bar Tool")
+    assert !macsweep.apps.owns("com.go.go", "Go", "Application Support", "Go")
+    assert !macsweep.apps.owns("com.apple.Safari", "Safari", "Caches", "com.apple.Safari")
+    assert !macsweep.apps.owns("", "Name", "Caches", "Name")
+}
+
+test "dates from mdls" {
+    assert macsweep.apps.parse_day("1970-01-02 00:00:01 +0000") == 86401
+    assert macsweep.apps.parse_day("2024-02-29 12:00:00 +0000") == 1709208000
+    assert macsweep.apps.parse_day("(null)") == 0
+}
+
+test "clones save nothing, copies do" {
+    assert macsweep.twins.Group { size: 10, copies: [copy(7), copy(7)] }.savings() == 0
+    assert macsweep.twins.Group { size: 10, copies: [copy(7), copy(7), copy(8)] }.savings() == 10
+    assert macsweep.twins.Group { size: 10, copies: [copy(0), copy(0)] }.savings() == 10
+}
+
+test "trends name the folder that changed, not everything above it" {
+    let old = macsweep.trends.parse("S\t1\t100\t/\n50000000\t/Users\n50000000\t/Users/me\n9000000\t/gone\n")
+    let new = macsweep.trends.parse("S\t2\t100\t/\n90000000\t/Users\n90000000\t/Users/me\n40000000\t/Users/me/new\n")
+    let c = macsweep.trends.compare(old, new)
+    assert c.len() == 2
+    assert c[0].path == "/Users/me/new" && c[0].grew()
+    assert c[1].path == "/gone" && !c[1].grew()
+}
+
+test "readable numbers" {
+    assert macsweep.text.bytes(999) == "999 B"
+    assert macsweep.text.bytes(1650855936) == "1.6 GB"
+    assert macsweep.text.bytes(23129808896) == "23.1 GB"
+    assert macsweep.text.count(1797482) == "1,797,482"
+    assert macsweep.text.middle("/Users/me/a/very/long/path.txt", 12) == "/Use…ath.txt"
+    assert macsweep.find.query("a\"b*") == "kMDItemFSName == \"*a\\\"b\\**\"cd"
+}

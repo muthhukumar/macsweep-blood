@@ -1,0 +1,40 @@
+/// Name search through Spotlight's index.
+namespace macsweep.find
+
+pub struct Hit { pub path: str, pub size: u64 }
+
+/// Quotes, stars and backslashes mean something in a Spotlight query.
+pub fn query(term: str) -> str {
+    let t = term.replace("\\", "\\\\").replace("\"", "\\\"").replace("*", "\\*")
+    "kMDItemFSName == \"*${t}*\"cd"
+}
+
+pub fn run(term: str, home: str) -> Vec<Hit> needs { std.sys.Process, std.sys.Fs } {
+    let out: Vec<Hit> = []
+    let text = macsweep.store.output("/usr/bin/mdfind", ["-onlyin", home.clone(), query(term)], 20)
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if n > 20000 { break }
+        let size = try { std.sys.Fs.lstat(line)?.len } catch { std.sys.IoError { .. } => continue }
+        out.push(Hit { path: line.clone(), size })
+    }
+    out.sort_by(|a, b| b.size.cmp(a.size))
+    out.truncate(2000)
+    out
+}
+
+pub fn write(hits: [Hit]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for h in hits { b.push_str("H\t${h.size}\t${macsweep.tree.escape(h.path)}\n") }
+    b
+}
+
+pub fn parse(text: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 3 && f[0] == "H" { out.push(Hit { size: std.num.parse_u64(f[1]) ?? 0, path: macsweep.tree.unescape(f[2]) }) }
+    }
+    out
+}

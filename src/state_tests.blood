@@ -1,0 +1,148 @@
+namespace macsweep.state
+
+const H: str = "/Users/me"
+
+priv fn node(parent: u32, kind: macsweep.tree.Kind, size: u64, name: str) -> macsweep.tree.Node {
+    macsweep.tree.Node { parent, kind, tag: .None, size, logical: size, count: if kind == .Dir { 0 } else { 1 }, mtime: 0, ino: 0, regen: 0, name: name.clone() }
+}
+
+priv fn copy(p: str) -> macsweep.twins.Copy { macsweep.twins.Copy { path: p.clone(), mtime: 0, storage: 0 } }
+
+/// Home with Movies/{a.mov, b.mov} and docs/a.mov, where the two a.mov are twins.
+priv fn sample() -> State {
+    let t = macsweep.scan.finish([
+        node(macsweep.tree.NONE, .Dir, 0, "me"), node(0u32, .Dir, 0, "Movies"), node(0u32, .Dir, 0, "docs"),
+        node(1u32, .File, 20000000, "a.mov"), node(1u32, .File, 30000000, "b.mov"), node(2u32, .File, 20000000, "a.mov"),
+    ])
+    t.root = H
+    let s = State { home: H, now: 1000000000, full: true, total: 100, free: 7, tree: move t }
+    s.twins = [macsweep.twins.Group { size: 20000000, copies: [copy("/Users/me/Movies/a.mov"), copy("/Users/me/docs/a.mov")] }]
+    s.refresh()
+    s
+}
+
+test "a heading keeps one twin, and the last copy can't be chosen" {
+    let s = sample()
+    update(mut s, .Page(2))
+    update(mut s, .Pick(0))
+    assert !s.picked("/Users/me/Movies/a.mov") && s.picked("/Users/me/docs/a.mov")
+    update(mut s, .Pick(1))
+    assert !s.picked("/Users/me/Movies/a.mov")
+    assert s.notice.contains("last copy")
+    // The other way round: the first copy is chosen by hand, then the heading.
+    update(mut s, .ClearBasket)
+    update(mut s, .Pick(1))
+    update(mut s, .Pick(0))
+    assert s.order.len() == 1
+}
+
+test "a folder swallows what was chosen inside it, and essential folders refuse" {
+    let s = sample()
+    update(mut s, .PickPath("/Users/me/docs/a.mov"))
+    update(mut s, .PickPath("/Users/me/docs"))
+    assert s.order.len() == 1 && s.basket_size() == 20000000
+    update(mut s, .PickPath("/Users/me/docs/a.mov"))
+    assert s.order.len() == 1
+    update(mut s, .PickPath("/Users/me/Movies"))
+    assert s.order.len() == 1 && s.notice.contains("essential folder")
+}
+
+test "the basket warns when folders would take every copy" {
+    let s = sample()
+    update(mut s, .PickPath("/Users/me/docs"))
+    assert s.lost_copies() == 0
+    update(mut s, .PickPath("/Users/me/Movies/a.mov"))
+    assert s.lost_copies() == 1
+}
+
+test "sweeping needs the review sheet and an item" {
+    let s = sample()
+    update(mut s, .Sweep)
+    update(mut s, .Basket)
+    assert !s.sheet && s.jobs.len() == 0
+    update(mut s, .PickPath("/Users/me/docs"))
+    update(mut s, .Sweep)
+    assert s.jobs.len() == 0
+    update(mut s, .Basket)
+    update(mut s, .Sweep)
+    assert s.jobs.len() == 1 && s.jobs[0][0] == "sweep"
+}
+
+test "after a sweep every page agrees, failures stay chosen and it can be undone" {
+    let s = sample()
+    update(mut s, .Open(s.tree.find("/Users/me/docs") ?? 0u32))
+    update(mut s, .PickPath("/Users/me/docs"))
+    update(mut s, .PickPath("/Users/me/Movies/b.mov"))
+    s.swept([
+        macsweep.sweep.Entry { what: "T", at: 1, size: 20000000, path: "/Users/me/docs", note: "/Users/me/.Trash/docs" },
+        macsweep.sweep.Entry { what: "F", at: 1, size: 0, path: "/Users/me/Movies/b.mov", note: "Locked" },
+    ])
+    assert s.at == 0u32 && s.tree.find("/Users/me/docs").is_none()
+    assert s.tree.nodes[0].size == 50000000
+    assert s.order.len() == 1 && s.picked("/Users/me/Movies/b.mov")
+    assert s.notice.contains("1 stayed: Locked")
+    assert s.undo.len() == 1
+    update(mut s, .PutAllBack)
+    assert s.jobs.len() == 1 && s.jobs[0][0] == "back" && s.undo.len() == 0
+}
+
+test "moving stays inside the list and scrolling stays inside its content" {
+    let s = sample()
+    update(mut s, .Page(1))
+    assert s.rows.len() == 3 && s.rows[0].name == "b.mov"
+    update(mut s, .Move(-5))
+    assert s.cursor == 0
+    update(mut s, .Move(50))
+    assert s.cursor == 2
+    update(mut s, .Wheel(900.0))
+    assert s.scroll == 0.0
+}
+
+test "the palette filters and runs" {
+    let s = sample()
+    update(mut s, .Palette)
+    update(mut s, .PaletteTyped("DUPL"))
+    assert s.matches().len() == 1
+    update(mut s, .PaletteEnter)
+    assert s.page == 2 && !s.palette
+    update(mut s, .Palette)
+    update(mut s, .PaletteTyped("zzz"))
+    update(mut s, .PaletteMove(1))
+    update(mut s, .PaletteEnter)
+    assert s.palette
+}
+
+test "treemap boxes fill the area, match their sizes and stay inside" {
+    let c = macsweep.squarify.lay([50.0, 30.0, 15.0, 5.0, 0.0], 0.0, 0.0, 200.0, 100.0)
+    assert c.len() == 4
+    let area: f32 = 0.0
+    for b in c {
+        area += b.w * b.h
+        assert b.x >= -0.01 && b.y >= -0.01 && b.x + b.w <= 200.1 && b.y + b.h <= 100.1
+    }
+    assert area > 19990.0 && area < 20010.0
+    assert c[0].w * c[0].h > 9990.0 && c[0].w * c[0].h < 10010.0
+    assert macsweep.squarify.lay([], 0.0, 0.0, 200.0, 100.0).len() == 0
+}
+
+test "clicking through the real window: tabs, a tick, the sheet and sweep" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(2048, 1240.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| macsweep.draw.window(st, mut v))
+    let top = ui.key("root").child("page").child("top")
+    w.input_with(mut s, .Activate { id: top.child("tabs").index(1) }, |st, mut v| macsweep.draw.window(st, mut v), step)
+    assert s.page == 1
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| macsweep.draw.window(st, mut v))
+    let row = ui.key("root").child("page").child("body").child("main").child("rows").child("l").index(0)
+    w.input_with(mut s, .Activate { id: row.child("tick") }, |st, mut v| macsweep.draw.window(st, mut v), step)
+    assert s.picked("/Users/me/Movies/b.mov")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| macsweep.draw.window(st, mut v))
+    w.input_with(mut s, .Activate { id: ui.key("root").child("page").child("foot").child("sweep") }, |st, mut v| macsweep.draw.window(st, mut v), step)
+    assert s.sheet
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| macsweep.draw.window(st, mut v))
+    w.input_with(mut s, .Activate { id: ui.key("root").child("veil").child("sheet").child("b").child("yes") }, |st, mut v| macsweep.draw.window(st, mut v), step)
+    assert s.jobs.len() == 1
+}
+
+priv fn step(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut s, move m); move c }

@@ -1,0 +1,130 @@
+/// Installed apps and the files they leave around the Library folder.
+namespace macsweep.apps
+
+pub struct Part { pub path: str, pub size: u64, pub picked: bool = true }
+pub struct App {
+    pub path: str
+    pub name: str
+    pub id: str
+    pub version: str
+    pub size: u64
+    /// Seconds since 1970, 0 when macOS doesn't know.
+    pub used: i64
+    pub running: bool
+    pub parts: Vec<Part> = []
+    pub open: bool = false
+}
+
+pub fn App.total(a: App) -> u64 {
+    let n = a.size
+    for p in a.parts { n += p.size }
+    n
+}
+
+/// Does a Library entry called `entry` belong to this app? Matching is exact or by whole id
+/// segments: `com.foo.bar` must never claim `com.foo.barista`.
+pub fn owns(id: str, name: str, folder: str, entry: str) -> bool {
+    if id.is_empty() || id.starts_with("com.apple.") || !id.contains(".") { return false }
+    if folder == "Preferences" { return entry == "${id}.plist" }
+    if folder == "Preferences/ByHost" { return entry.starts_with("${id}.") && entry.ends_with(".plist") }
+    if folder == "Saved Application State" { return entry == "${id}.savedState" }
+    if folder == "HTTPStorages" || folder == "Cookies" { return entry == id || entry == "${id}.binarycookies" }
+    if folder == "LaunchAgents" { return entry == "${id}.plist" || (entry.starts_with("${id}.") && entry.ends_with(".plist")) }
+    if folder == "Group Containers" { return entry == "group.${id}" || entry.ends_with(".${id}") }
+    if entry == id { return true }
+    // A short name like "Go" would match folders that belong to something else.
+    (folder == "Application Support" || folder == "Caches" || folder == "Logs") && name.len() >= 4 && entry == name
+}
+
+const FOLDERS: [str; 13] = [
+    "Application Support", "Caches", "Preferences", "Preferences/ByHost", "Containers", "Group Containers", "Saved Application State",
+    "Logs", "HTTPStorages", "WebKit", "Cookies", "Application Scripts", "LaunchAgents",
+]
+
+priv fn part(s: str, a: u64, b: u64) -> i64 { std.num.parse_i64(s[a..b].clone()) ?? -1 }
+
+fn changed(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.modified.ns / 1000000000 } catch { std.sys.IoError { .. } => 0 } }
+
+/// `mdls` prints `2026-12-01 09:30:00 +0000`.
+pub fn parse_day(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let (y, m, d, hh, mm, ss) = (part(s, 0, 4), part(s, 5, 7), part(s, 8, 10), part(s, 11, 13), part(s, 14, 16), part(s, 17, 19))
+    if y < 1970 || m < 1 || d < 1 || hh < 0 || mm < 0 || ss < 0 { return 0 }
+    // Days since 1970 (Howard Hinnant's civil-days formula).
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1
+    (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+pub fn run(home: str, full_access: bool, on: |u64, u64, str| -> ()) -> Vec<App> needs { std.sys.Fs, std.sys.Process, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock, macsweep.native.Mac } {
+    let paths: Vec<str> = []
+    for dir in ["/Applications", "${home}/Applications"] {
+        for n in macsweep.store.names(dir) {
+            let p = "${dir}/${n}"
+            if n.ends_with(".app") { paths.push(p) }
+            // Vendor folders such as /Applications/Setapp hold apps one level down.
+            else { for m in macsweep.store.names(p) { if m.ends_with(".app") { paths.push("${p}/${m}") } } }
+        }
+    }
+    let ps = macsweep.store.output("/bin/ps", ["-axo", "comm="], 10)
+    let library: Vec<Vec<str>> = []
+    // Other apps' folders are behind a macOS prompt, so they are read only with Full Disk Access.
+    for f in FOLDERS { library.push(if full_access { macsweep.store.names("${home}/Library/${f}") } else { [] }) }
+    let out: Vec<App> = []
+    let total = paths.len()
+    let i: u64 = 0
+    for p in paths {
+        i += 1
+        let file = macsweep.rules.leaf(p)
+        let short = file[0..file.len() - 4].clone()
+        on(i, total, short)
+        let size = macsweep.store.size_of(p, home)
+        if size == 0 { continue }
+        let name = macsweep.native.bundle(p, 0u32)
+        let a = App {
+            path: p.clone(), name: if name.is_empty() { short } else { name }, id: macsweep.native.bundle(p, 1u32), version: macsweep.native.bundle(p, 2u32), size
+            used: parse_day(macsweep.store.output("/usr/bin/mdls", ["-raw", "-name", "kMDItemLastUsedDate", p.clone()], 5))
+            running: ps.contains("${p}/Contents/MacOS/")
+        }
+        for f in 0..FOLDERS.len() {
+            for e in library[f] {
+                if !owns(a.id, a.name, FOLDERS[f], e) { continue }
+                let path = "${home}/Library/${FOLDERS[f]}/${e}"
+                let n = macsweep.store.size_of(path, home)
+                if n > 0 { a.parts.push(Part { path, size: n }) }
+            }
+        }
+        // Spotlight often doesn't know. An app that changed its files was running then.
+        for p in a.parts { a.used = std.num.max(a.used, changed(p.path)) }
+        a.parts.sort_by(|x, y| y.size.cmp(x.size))
+        out.push(move a)
+    }
+    out.sort_by(|a, b| b.total().cmp(a.total()))
+    out
+}
+
+pub fn write(list: [App]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for a in list {
+        b.push_str("A\t${a.size}\t${a.used}\t${a.running}\t${macsweep.tree.escape(a.path)}\t${macsweep.tree.escape(a.name)}\t${macsweep.tree.escape(a.id)}\t${macsweep.tree.escape(a.version)}\n")
+        for p in a.parts { b.push_str("L\t${p.size}\t${macsweep.tree.escape(p.path)}\n") }
+    }
+    b
+}
+
+pub fn parse(text: str) -> Vec<App> {
+    let out: Vec<App> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 8 && f[0] == "A" {
+            out.push(App { size: std.num.parse_u64(f[1]) ?? 0, used: std.num.parse_i64(f[2]) ?? 0, running: f[3] == "true", path: macsweep.tree.unescape(f[4]), name: macsweep.tree.unescape(f[5]), id: macsweep.tree.unescape(f[6]), version: macsweep.tree.unescape(f[7]) })
+        } else if f.len() == 3 && f[0] == "L" && out.len() > 0 {
+            let last = out.len() - 1
+            out[last].parts.push(Part { size: std.num.parse_u64(f[1]) ?? 0, path: macsweep.tree.unescape(f[2]) })
+        }
+    }
+    out
+}

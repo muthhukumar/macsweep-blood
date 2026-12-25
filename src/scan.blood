@@ -1,0 +1,197 @@
+/// Walks a folder in parallel. Sizes are blocks really used on disk, a hard-linked file counts
+/// once, and the walk stays on one volume.
+namespace macsweep.scan
+
+const CHUNK: u64 = 65536
+const BATCH: u64 = 2048
+
+struct Dir { path: str, name: str, parent: u32, tag: macsweep.tree.Tag, under: bool }
+struct Leaf { name: str, size: u64, logical: u64, mtime: i64, ino: u64 }
+struct Sub { name: str }
+
+struct Listing {
+    subs: Vec<Sub> = []
+    big: Vec<Leaf> = []
+    linked: Vec<Leaf> = []
+    small: u64 = 0
+    small_n: u64 = 0
+    markers: Vec<str> = []
+    denied: bool = false
+}
+
+@derive(Copy) pub struct Progress { pub files: u64 = 0, pub bytes: u64 = 0, pub dirs: u64 = 0 }
+
+priv fn is_marker(name: str) -> bool {
+    for (_, m) in macsweep.rules.BUILD_DIRS { if m == name { return true } }
+    false
+}
+
+priv fn list(path: str, dev: u64) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = Listing {}
+    let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir_nofollow(path)?) } catch { std.os.Errno { .. } => .None }
+    let .Some(dir) = move opened else { out.denied = true; return out }
+    defer std.os.DirFd.close_quiet(move dir)
+    if (walk.dir_dev(dir) ?? dev) != dev { return out }
+    let buf = std.bytes.Bytes.new()
+    try {
+        loop {
+            let n = walk.bulk_read_dir_chunk(dir, .Metadata, mut buf, CHUNK)?
+            if n <= 0 { break }
+            let at: u64 = 0
+            for _ in 0..n.to_u64() {
+                match walk.bulk_decode_rec(buf.view_of(), at, dev) {
+                    .DotSkip { rec_end } => at = rec_end
+                    .Malformed { rec_end } => at = rec_end
+                    .Truncated => break
+                    .Entry { rec_end, noff, raw_len, entry_err, objtype, nlink, mtime_sec, dsize, asize, ino, .. } => {
+                        at = rec_end
+                        if entry_err != 0 { continue }
+                        let name = std.text.from_utf8_slice(buf.view_of()[noff..noff + raw_len]) ?? ""
+                        if name.is_empty() { out.small += dsize; out.small_n += 1; continue }
+                        match walk.darwin_objtype_kind(objtype) {
+                            .Dir => out.subs.push(Sub { name })
+                            .File => {
+                                if is_marker(name) { out.markers.push(name.clone()) }
+                                let leaf = Leaf { name, size: dsize, logical: asize, mtime: mtime_sec, ino }
+                                if nlink > 1u32 { out.linked.push(move leaf) }
+                                else if dsize >= macsweep.tree.KEEP { out.big.push(move leaf) }
+                                else { out.small += dsize; out.small_n += 1 }
+                            }
+                            _ => { out.small += dsize; out.small_n += 1 }
+                        }
+                    }
+                }
+            }
+        }
+    } catch { std.os.Errno { .. } => out.denied = true }
+    out
+}
+
+/// Scans `root`. `on` hears about progress after every batch of folders.
+pub fn run(root: str, home: str, on: |Progress, str| -> ()) -> macsweep.tree.Tree needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let dev: u64 = {
+        let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir(root)?) } catch { std.os.Errno { .. } => .None }
+        match move opened {
+            .Some(d) => { let v = walk.dir_dev(d) ?? 0; std.os.DirFd.close_quiet(move d); v }
+            .None => return macsweep.tree.Tree { root: root.clone() }
+        }
+    }
+    let nodes: Vec<macsweep.tree.Node> = []
+    let seen: Set<u64> = Set.new()
+    let prog = Progress {}
+    let denied: u64 = 0
+    // `todo` holds one level of folders; its results append the next level.
+    let todo: Vec<Dir> = [Dir { path: root.clone(), name: macsweep.rules.leaf(root), parent: macsweep.tree.NONE, tag: .None, under: false }]
+    while todo.len() > 0 {
+        let next: Vec<Dir> = []
+        let start: u64 = 0
+        while start < todo.len() {
+            let end = std.num.min(start + BATCH, todo.len())
+            let found = std.tasks.par_map_dynamic(todo.view_of()[start..end], 8, |d| list(d.path, dev))
+            for i in 0..found.len() {
+                let l = found[i]
+                let d = todo[start + i]
+                let id = nodes.len().to_u32()
+                if l.denied { denied += 1 }
+                nodes.push(macsweep.tree.Node {
+                    parent: d.parent, kind: .Dir, tag: d.tag, size: 0, logical: 0, count: 0, mtime: 0, ino: 0, regen: 0, name: d.name.clone()
+                })
+                let small = l.small
+                let small_n = l.small_n
+                for f in l.big {
+                    nodes.push(macsweep.tree.Node { parent: id, kind: .File, tag: .None, size: f.size, logical: f.logical, count: 1, mtime: f.mtime, ino: f.ino, regen: if d.under { f.size } else { 0 }, name: f.name.clone() })
+                    prog.bytes += f.size
+                }
+                for f in l.linked {
+                    let fresh = seen.insert(f.ino)
+                    let size = if fresh { f.size } else { 0 }
+                    if size >= macsweep.tree.KEEP {
+                        nodes.push(macsweep.tree.Node { parent: id, kind: .File, tag: .None, size, logical: f.logical, count: 1, mtime: f.mtime, ino: f.ino, regen: if d.under { size } else { 0 }, name: f.name.clone() })
+                        prog.bytes += size
+                    } else { small += size; small_n += 1 }
+                }
+                if small_n > 0 {
+                    nodes.push(macsweep.tree.Node { parent: id, kind: .Rest, tag: .None, size: small, logical: small, count: small_n, mtime: 0, ino: 0, regen: if d.under { small } else { 0 }, name: "" })
+                }
+                prog.bytes += small
+                prog.files += small_n + l.big.len()
+                prog.dirs += 1
+                for s in l.subs {
+                    let path = if d.path == "/" { "/${s.name}" } else { "${d.path}/${s.name}" }
+                    let tag: macsweep.tree.Tag = if d.under { .None }
+                        else if macsweep.rules.is_cache_dir(macsweep.rules.normalize(path), home) { .Cache }
+                        else if macsweep.rules.is_build_dir(s.name, l.markers.view_of()) && macsweep.rules.may_hold_projects(d.path, home) { .Build }
+                        else { .None }
+                    next.push(Dir { path, name: s.name.clone(), parent: id, tag, under: d.under || tag != .None })
+                }
+            }
+            on(prog, todo[end - 1].path)
+            start = end
+        }
+        todo = move next
+    }
+    let t = finish(move nodes)
+    t.root = root.clone()
+    t.at = std.sys.Clock.wall().ns / 1000000000
+    t.ms = (std.sys.Clock.now() - t0) / 1000000
+    t.denied = denied
+    t
+}
+
+/// Adds sizes up the tree, folds everything under 1 MB into its folder's "smaller files" row and
+/// orders children by size.
+pub fn finish(move nodes: Vec<macsweep.tree.Node>) -> macsweep.tree.Tree {
+    let n = nodes.len()
+    // Folders were numbered before anything inside them, so one backwards pass adds everything up.
+    let i = n
+    while i > 1 {
+        i -= 1
+        let p = nodes[i].parent.to_u64()
+        let (size, count, regen) = (nodes[i].size, nodes[i].count, nodes[i].regen)
+        nodes[p].size += size
+        nodes[p].count += count
+        nodes[p].regen += regen
+    }
+    let kids: Vec<Vec<u32>> = []
+    for _ in 0..n { kids.push([]) }
+    let rest_size: Vec<u64> = Vec.filled(n, 0)
+    let rest_count: Vec<u64> = Vec.filled(n, 0)
+    let rest_regen: Vec<u64> = Vec.filled(n, 0)
+    for j in 1..n {
+        let p = nodes[j].parent.to_u64()
+        if nodes[j].kind == .Rest || nodes[j].size < macsweep.tree.KEEP {
+            // A folder this small takes everything below it along; its own children have a small parent.
+            if nodes[p].size >= macsweep.tree.KEEP || p == 0 {
+                rest_size[p] += nodes[j].size
+                rest_count[p] += nodes[j].count
+                rest_regen[p] += nodes[j].regen
+            }
+        } else { kids[p].push(j.to_u32()) }
+    }
+    let out = macsweep.tree.Tree {}
+    if n == 0 { return out }
+    // Breadth first again, so parents still come before children in the smaller tree.
+    let queue: Vec<(u64, u32)> = [(0, macsweep.tree.NONE)]
+    let q: u64 = 0
+    while q < queue.len() {
+        let (from, parent) = queue[q]
+        let id = out.nodes.len().to_u32()
+        let src = nodes[from]
+        out.nodes.push(macsweep.tree.Node { parent, kind: src.kind, tag: src.tag, size: src.size, logical: src.logical, count: src.count, mtime: src.mtime, ino: src.ino, regen: src.regen, name: src.name.clone() })
+        out.kids.push([])
+        if parent != macsweep.tree.NONE { out.kids[parent.to_u64()].push(id) }
+        let order: Vec<u32> = kids[from].clone()
+        order.sort_by(|a, b| nodes[b.to_u64()].size.cmp(nodes[a.to_u64()].size))
+        for k in order { queue.push((k.to_u64(), id)) }
+        if rest_count[from] > 0 && src.kind == .Dir {
+            let r = out.nodes.len().to_u32()
+            out.nodes.push(macsweep.tree.Node { parent: id, kind: .Rest, tag: .None, size: rest_size[from], logical: rest_size[from], count: rest_count[from], mtime: 0, ino: 0, regen: rest_regen[from], name: "" })
+            out.kids.push([])
+            out.kids[id.to_u64()].push(r)
+        }
+        q += 1
+    }
+    out.sort_kids()
+    out
+}

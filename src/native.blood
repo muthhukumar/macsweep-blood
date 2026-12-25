@@ -1,0 +1,27 @@
+/// The few macOS calls Blood's standard library doesn't have. See native/shim.h.
+namespace macsweep.native
+
+pub shareable extern service Mac {
+    fn trash(path: [u8], mut out: [u8]) -> i64 = "ms_trash"
+    fn clone_id(path: [u8]) -> u64 = "ms_clone_id"
+    fn capacity(which: u32) -> u64 = "ms_capacity"
+    fn full_disk_access() -> u32 = "ms_full_disk_access"
+    fn outlive_reader() = "ms_outlive_reader"
+    fn bundle(path: [u8], which: u32, mut out: [u8]) -> i64 = "ms_bundle"
+}
+
+/// Where an item went, or why it stayed.
+pub fn trash(path: str) -> Result<str, str> needs { Mac } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = Mac.trash(std.bytes.of_str(path), mut buf)
+    let len = if n < 0 { (0 - n).to_u64() } else { n.to_u64() }
+    let text = std.text.from_utf8_slice(buf[0..std.num.min(len, 4096)]) ?? "Unknown error"
+    if n > 0 { .Ok(move text) } else { .Err(move text) }
+}
+
+pub fn bundle(path: str, which: u32) -> str needs { Mac } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n = Mac.bundle(std.bytes.of_str(path), which, mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf[0..std.num.min(n.to_u64(), 1024)]) ?? ""
+}

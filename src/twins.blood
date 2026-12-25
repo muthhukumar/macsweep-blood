@@ -1,0 +1,147 @@
+/// Files with the same contents: same size, then the same first and last 64 KB, then the same BLAKE3
+/// of everything. APFS clones share their storage, so only separate copies count as savings.
+namespace macsweep.twins
+
+const SPAN: u64 = 65536
+const STEP: u64 = 1048576
+
+pub struct Copy { pub path: str, pub mtime: i64, pub storage: u64, pub picked: bool = false }
+pub struct Group { pub size: u64, pub copies: Vec<Copy> = [] }
+struct Cand { path: str, logical: u64, size: u64, mtime: i64 }
+
+/// Separate copies on disk, once clones are counted together.
+pub fn Group.families(g: Group) -> u64 {
+    let seen: Set<u64> = Set.new()
+    let alone: u64 = 0
+    for c in g.copies { if c.storage == 0 { alone += 1 } else { let _ = seen.insert(c.storage) } }
+    alone + seen.len()
+}
+pub fn Group.savings(g: Group) -> u64 { let f = g.families(); if f > 1 { (f - 1) * g.size } else { 0 } }
+
+priv fn hex(d: [u8; 32]) -> str {
+    let s = ""
+    for b in d { s.push("${b.to_u64()}.") }
+    s
+}
+
+/// "" when the file can't be read or changed size.
+priv fn digest(path: str, size: u64, whole: bool) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.size(fd)? != size { return "" }
+        let h = std.hash.Blake3.new()
+        let buf = std.bytes.Bytes.new()
+        if whole {
+            let at: u64 = 0
+            while at < size {
+                buf.clear()
+                let n = std.sys.Fs.read_at(fd, at, STEP, mut buf)?
+                if n == 0 { return "" }
+                h.update(buf.view_of())
+                at += n
+            }
+        } else {
+            let head = std.num.min(size, SPAN)
+            if std.sys.Fs.read_at(fd, 0, head, mut buf)? != head { return "" }
+            h.update(buf.view_of())
+            if size > SPAN {
+                let tail = std.num.min(size - SPAN, SPAN)
+                buf.clear()
+                if std.sys.Fs.read_at(fd, size - tail, tail, mut buf)? != tail { return "" }
+                h.update(buf.view_of())
+            }
+        }
+        hex(h.finish())
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn split(move cands: Vec<Cand>, whole: bool, on: |u64, u64| -> ()) -> Vec<Vec<Cand>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total: u64 = 0
+    for c in cands { total += if whole { c.logical } else { 1 } }
+    let done: u64 = 0
+    let keys: Vec<str> = []
+    let at: u64 = 0
+    while at < cands.len() {
+        let end = std.num.min(at + (if whole { 8 } else { 256 }), cands.len())
+        let part = std.tasks.par_map_dynamic(cands.view_of()[at..end], 1, |c| digest(c.path, c.logical, whole))
+        for i in 0..part.len() { keys.push("${cands[at + i].logical}:${part[i]}"); done += if whole { cands[at + i].logical } else { 1 } }
+        on(done, total)
+        at = end
+    }
+    let index: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<Cand>> = []
+    let i: u64 = 0
+    for c in move cands {
+        let k = keys[i].clone()
+        i += 1
+        if k.ends_with(":") { continue }
+        match index.get_view(k) {
+            .Some(g) => { let at = g.clone(); groups[at].push(move c) }
+            .None => { index.insert(move k, groups.len()); groups.push([move c]) }
+        }
+    }
+    let out: Vec<Vec<Cand>> = []
+    for g in move groups { if g.len() > 1 { out.push(move g) } }
+    out
+}
+
+pub fn run(t: macsweep.tree.Tree, home: str, on: |str, u64, u64| -> ()) -> Vec<Group> needs { std.sys.Fs, std.tasks.Tasks, macsweep.native.Mac } {
+    let by_size: Map<u64, u64> = Map.new()
+    let inos: Set<u64> = Set.new()
+    let pool: Vec<Cand> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        // Caches, build output and app data are full of copies nobody should sort through by hand.
+        if n.kind != .File || n.regen > 0 || n.logical == 0 { continue }
+        let path = macsweep.rules.normalize(t.path(i.to_u32()))
+        if !macsweep.rules.may_have_twins(path, home) { continue }
+        if !macsweep.rules.protection(path, home).is_empty() || !inos.insert(n.ino) { continue }
+        by_size.insert(n.logical, (by_size.lookup(n.logical) ?? 0) + 1)
+        pool.push(Cand { path, logical: n.logical, size: n.size, mtime: n.mtime })
+    }
+    let cands: Vec<Cand> = []
+    for c in move pool { if (by_size.lookup(c.logical) ?? 0) > 1 { cands.push(move c) } }
+    let near = split(move cands, false, |d, n| on("Comparing first and last blocks", d, n))
+    let small: Vec<Vec<Cand>> = []
+    let large: Vec<Cand> = []
+    for g in move near {
+        if g[0].logical <= SPAN * 2 { small.push(move g) } else { for c in move g { large.push(move c) } }
+    }
+    let same = split(move large, true, |d, n| on("Reading whole files", d, n))
+    for g in move small { same.push(move g) }
+    let out: Vec<Group> = []
+    for g in move same {
+        let grp = Group { size: 0 }
+        for c in g {
+            grp.size = std.num.max(grp.size, c.size)
+            grp.copies.push(Copy { path: c.path.clone(), mtime: c.mtime, storage: macsweep.native.Mac.clone_id(std.bytes.of_str(c.path)) })
+        }
+        grp.copies.sort_by(|a, b| a.mtime.cmp(b.mtime))
+        out.push(move grp)
+    }
+    out.sort_by(|a, b| b.savings().cmp(a.savings()))
+    out
+}
+
+pub fn write(groups: [Group]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for g in groups {
+        b.push_str("G\t${g.size}\n")
+        for c in g.copies { b.push_str("F\t${c.mtime}\t${c.storage}\t${macsweep.tree.escape(c.path)}\n") }
+    }
+    b
+}
+
+pub fn parse(text: str) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 2 && f[0] == "G" { out.push(Group { size: std.num.parse_u64(f[1]) ?? 0 }) }
+        else if f.len() == 4 && f[0] == "F" && out.len() > 0 {
+            let last = out.len() - 1
+            out[last].copies.push(Copy { mtime: std.num.parse_i64(f[1]) ?? 0, storage: std.num.parse_u64(f[2]) ?? 0, path: macsweep.tree.unescape(f[3]) })
+        }
+    }
+    out
+}
