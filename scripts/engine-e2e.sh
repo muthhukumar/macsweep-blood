@@ -39,6 +39,12 @@ ok "the home Library is refused" '[ -d "$H/Library" ] && grep -q "Essential fold
 for i in 1 2 3 4 5 6; do echo x >"$H/.Trash/p$i"; done; ls -d "$H"/.Trash/p* >"$T/list"
 "$BIN" sweep "$T/list" | head -c 1 >/dev/null; sleep 1
 ok "a sweep outlives its window and logs every item" '[ -z "$(ls "$H/.Trash")" ] && [ "$(grep -c "/p[1-6]" "$D/log.tsv")" = 6 ]'
+# Listing a folder that lives only in iCloud must not download it, or wait for it. Needs one on this Mac.
+cloud=$(find "$REAL_HOME/Library/Mobile Documents" -maxdepth 6 -type d -flags +dataless -prune -print 2>/dev/null | head -1)
+if [ -n "$cloud" ]; then
+  perl -e 'alarm 10; exec @ARGV' "$BIN" scan "$(dirname "$cloud")" >/dev/null; code=$?
+  ok "a folder that lives only in iCloud doesn't stall the scan and stays there" '[ $code = 0 ] && grep -q "^macsweep1" "$D/tree.tsv" && ls -ldO "$cloud" | grep -q dataless'
+else echo "skip no iCloud-only folder on this Mac"; fi
 # A real move to the real Trash and back.
 export HOME="$REAL_HOME"
 f="$T/macsweep-e2e-$$.txt"; echo hello >"$f"; printf '%s\n' "$f" >"$T/list"

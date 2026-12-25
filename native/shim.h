@@ -12,5 +12,8 @@ uint64_t ms_capacity(uint32_t which);
 uint32_t ms_full_disk_access(void);
 // A sweep must finish even if the window that reads its progress is gone.
 void ms_outlive_reader(void);
+// Files that live only in iCloud fail to read (EDEADLK) instead of being downloaded, which can
+// block forever. 1 when the policy is on.
+uint32_t ms_never_download(void);
 // CFBundle facts: which = 0 display name, 1 identifier, 2 version. Returns bytes written.
 int64_t ms_bundle(const uint8_t *path, size_t path_len, uint32_t which, uint8_t *out, size_t out_len);

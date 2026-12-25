@@ -36,6 +36,7 @@ terminal too (`macsweep help`).
 - Everything goes to the Trash. Only things directly in the Trash are deleted for good.
 - macOS, essential folders, keys, and anything inside an app or a git repository's `.git` are refused by the engine, not just hidden.
 - `node_modules` and friends count as rebuildable only inside your own projects, never in apps or hidden tool folders.
+- Nothing is ever downloaded from iCloud: files that live only there are skipped.
 - Duplicates never come from repositories, apps or photo libraries, and the last copy can't be chosen.
 
 ## Fonts

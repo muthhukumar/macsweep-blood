@@ -6,6 +6,7 @@ pub shareable extern service Mac {
     fn clone_id(path: [u8]) -> u64 = "ms_clone_id"
     fn capacity(which: u32) -> u64 = "ms_capacity"
     fn full_disk_access() -> u32 = "ms_full_disk_access"
+    fn never_download() -> u32 = "ms_never_download"
     fn outlive_reader() = "ms_outlive_reader"
     fn bundle(path: [u8], which: u32, mut out: [u8]) -> i64 = "ms_bundle"
 }

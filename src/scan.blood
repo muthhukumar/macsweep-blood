@@ -2,6 +2,9 @@
 /// once, and the walk stays on one volume.
 namespace macsweep.scan
 
+/// What macOS answers for a folder that lives only in iCloud. It takes no space here.
+const IN_CLOUD: i32 = 11
+
 const CHUNK: u64 = 65536
 const BATCH: u64 = 2048
 
@@ -28,7 +31,7 @@ priv fn is_marker(name: str) -> bool {
 
 priv fn list(path: str, dev: u64) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
     let out = Listing {}
-    let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir_nofollow(path)?) } catch { std.os.Errno { .. } => .None }
+    let opened: Option<std.os.DirFd> = try { .Some(std.os.DirFd.open_dir_nofollow(path)?) } catch { std.os.Errno { code } => { if code == IN_CLOUD { return out }; .None } }
     let .Some(dir) = move opened else { out.denied = true; return out }
     defer std.os.DirFd.close_quiet(move dir)
     if (walk.dir_dev(dir) ?? dev) != dev { return out }
@@ -63,7 +66,7 @@ priv fn list(path: str, dev: u64) -> Listing needs { std.os.Libc, walk.DarwinBul
                 }
             }
         }
-    } catch { std.os.Errno { .. } => out.denied = true }
+    } catch { std.os.Errno { code } => { if code != IN_CLOUD { out.denied = true } } }
     out
 }
 

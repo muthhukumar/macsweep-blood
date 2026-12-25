@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <sys/attr.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "shim.h"
@@ -85,6 +86,10 @@ uint32_t ms_full_disk_access(void) {
         return 1;
     }
     return 0;
+}
+
+uint32_t ms_never_download(void) {
+    return setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0;
 }
 
 void ms_outlive_reader(void) { signal(SIGPIPE, SIG_IGN); }
