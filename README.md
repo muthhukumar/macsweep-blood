@@ -1,7 +1,8 @@
 # MacSweep, in Blood
 
 A native macOS disk cleaner written in [Blood](https://blood-lang.org) with its `ui` package. It's a rebuild of
-MacSweep (Rust and Tauri), styled after Blood's own site.
+an app I first wrote in Swift, then in Rust with Tauri, styled after Blood's own site. Blood is pre-alpha, so treat
+this as an experiment and look in the Trash before you empty it.
 
     ./build.sh            build "build/MacSweep Blood.app"
     ./build.sh install    also put it in /Applications and open it
