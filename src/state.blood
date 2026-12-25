@@ -3,12 +3,15 @@
 namespace macsweep.state
 
 pub const ROW: f32 = 36.0
+/// A row of the map's side list, and of the list of chosen things.
+pub const KID: f32 = 40.0
+pub const ITEM: f32 = 26.0
 pub const TOP: f32 = 88.0
 pub const FOOT: f32 = 52.0
 pub const PAGES: [str; 8] = ["Map", "Files", "Twins", "Junk", "Apps", "Search", "Trends", "Log"]
 
 pub enum Msg {
-    Page(u64), Open(u32), Up, Tick, Resized(ui.WindowInfo), Wheel(f32)
+    Page(u64), Open(u32), Up, Tick, Resized(ui.WindowInfo), Wheel(f32), WheelSheet(f32)
     Pick(u64), Fold(u64), Cursor(u64), Move(i64), PickHere, OpenHere
     PickPath(str), Drop(str), ClearBasket
     Kind(u64), Age(u64), Typed(str), Search, Scan, Look, Reveal, Access
@@ -56,6 +59,7 @@ pub struct State {
     pub log: Vec<macsweep.sweep.Entry> = []
     pub rows: Vec<Row> = []
     pub scroll: f32 = 0.0
+    pub sheet_scroll: f32 = 0.0
     pub cursor: u64 = 0
     pub kind: u64 = 0
     pub age: u64 = 0
@@ -286,16 +290,22 @@ pub fn State.refresh(mut s: State) {
     clamp(mut s)
 }
 
+pub fn State.map_h(s: State) -> f32 { s.h - TOP - FOOT - 46.0 }
+
+/// How many chosen things the sweep sheet shows at once.
+pub fn State.sheet_fit(s: State) -> u64 { std.num.min(s.order.len(), std.num.min(10, (std.f32.max(ITEM, s.h - 330.0) / ITEM).to_u64())) }
+
 fn clamp(mut s: State) {
-    let most = s.rows.len().to_f32() * ROW - s.list_h()
+    let most = if s.page == 0 { s.map_kids().len().to_f32() * KID - s.map_h() } else { s.rows.len().to_f32() * ROW - s.list_h() }
     if s.scroll > most { s.scroll = most }
     if s.scroll < 0.0 { s.scroll = 0.0 }
 }
 
 fn show_cursor(mut s: State) {
-    let y = s.cursor.to_f32() * ROW
+    let (tall, h) = if s.page == 0 { (KID, s.map_h()) } else { (ROW, s.list_h()) }
+    let y = s.cursor.to_f32() * tall
     if y < s.scroll { s.scroll = y }
-    if y + ROW > s.scroll + s.list_h() { s.scroll = y + ROW - s.list_h() }
+    if y + tall > s.scroll + h { s.scroll = y + tall - h }
     clamp(mut s)
 }
 
@@ -353,7 +363,7 @@ fn command(mut s: State, c: u64) {
     s.palette = false
     if c < 8 { go(mut s, c) }
     else if c == 8 { s.start(["scan"]) }
-    else if c == 9 { s.sheet = s.order.len() > 0 }
+    else if c == 9 { s.sheet = false; update(mut s, .Basket) }
     else if c == 10 { update(mut s, .ClearBasket) }
     else if c == 11 { update(mut s, .PutAllBack) }
     else if c == 12 { s.asks.push(.Settings) }
@@ -378,18 +388,21 @@ pub fn update(mut s: State, move msg: Msg) {
                 s.cursor = 0
                 let k = s.map_kids()
                 for i in 0..k.len() { if k[i] == from { s.cursor = i } }
+                s.scroll = 0.0
+                show_cursor(mut s)
             }
         }
         .Tick => s.tick += 1
         .Resized(i) => { if i.w > 0.0 { s.w = i.w; s.h = i.h; clamp(mut s) } }
         .Wheel(dy) => { s.scroll += dy; clamp(mut s) }
+        .WheelSheet(dy) => s.sheet_scroll = std.f32.max(0.0, std.f32.min(s.sheet_scroll + dy, s.order.len().to_f32() * ITEM - s.sheet_fit().to_f32() * ITEM))
         .Cursor(i) => s.cursor = i
         .Move(d) => {
             let n = if s.page == 0 { s.map_kids().len() } else { s.rows.len() }
             if n > 0 {
                 let to = s.cursor.to_i64() + d
                 s.cursor = if to < 0 { 0 } else if to.to_u64() >= n { n - 1 } else { to.to_u64() }
-                if s.page > 0 { show_cursor(mut s) }
+                show_cursor(mut s)
             }
         }
         .Pick(i) => { s.cursor = i; pick(mut s, i) }
@@ -428,7 +441,7 @@ pub fn update(mut s: State, move msg: Msg) {
         .Look => { let t = s.target(); if !t.is_empty() { s.asks.push(.Look(move t)) } }
         .Reveal => { let t = s.target(); if !t.is_empty() { s.asks.push(.Reveal(move t)) } }
         .Access => s.asks.push(.Settings)
-        .Basket => s.sheet = !s.sheet && s.order.len() > 0
+        .Basket => { s.sheet = !s.sheet && s.order.len() > 0; s.sheet_scroll = 0.0 }
         .Close => {
             if s.palette { s.palette = false } else if s.sheet { s.sheet = false } else if !s.notice.is_empty() { s.notice = "" }
             else if s.page == 0 { update(mut s, .Up) }

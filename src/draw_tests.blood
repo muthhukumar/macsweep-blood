@@ -1,0 +1,54 @@
+namespace macsweep.draw
+
+fn turn(mut s: macsweep.state.State, move msg: macsweep.state.Msg, move c: ui.Cmds<macsweep.state.Msg>) -> ui.Cmds<macsweep.state.Msg> { macsweep.state.update(mut s, move msg); c }
+
+/// A Files page with far more rows than fit.
+priv fn long() -> macsweep.state.State {
+    let nodes: Vec<macsweep.tree.Node> = [macsweep.tree.Node { parent: macsweep.tree.NONE, kind: .Dir, tag: .None, size: 0, logical: 0, count: 0, mtime: 0, ino: 0, regen: 0, name: "me" }]
+    for i in 0u64..200u64 {
+        nodes.push(macsweep.tree.Node { parent: 0u32, kind: .File, tag: .None, size: 20000000 + i, logical: 20000000, count: 1, mtime: 0, ino: 0, regen: 0, name: "f${i}.mov" })
+    }
+    let t = macsweep.scan.finish(move nodes)
+    t.root = "/Users/me"
+    let s = macsweep.state.State { home: "/Users/me", now: 1000000000, full: true, total: 100, free: 7, tree: move t }
+    macsweep.state.update(mut s, .Page(1))
+    s
+}
+
+test "the wheel scrolls the list under the pointer" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let s = long()
+    let w = ui.Scene.open<macsweep.state.Msg>(1024u64, s.w, s.h)
+    let _ = w.step_with(s, mut sh, text, window)
+    w.input_with(mut s, .Wheel { x: 700.0, y: 400.0, dy: 60.0 }, window, turn)
+    assert s.scroll == 60.0
+}
+
+/// Turns the wheel once over (x, y) of the window as it's drawn now.
+priv fn spin(mut s: macsweep.state.State, x: f32, y: f32) {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<macsweep.state.Msg>(1024u64, s.w, s.h)
+    let _ = w.step_with(s, mut sh, text, window)
+    w.input_with(mut s, .Wheel { x, y, dy: 60.0 }, window, turn)
+}
+
+test "the wheel scrolls the map's side list, and stops at its end" {
+    let s = long()
+    macsweep.state.update(mut s, .Page(0))
+    spin(mut s, s.w - 100.0, 400.0)
+    assert s.scroll == 60.0
+    macsweep.state.update(mut s, .Wheel(1000000.0))
+    assert s.scroll == std.f32.max(0.0, s.map_kids().len().to_f32() * macsweep.state.KID - s.map_h())
+}
+
+test "the wheel scrolls the chosen things, and not the list behind them" {
+    let s = long()
+    for i in 0u64..40u64 { macsweep.state.update(mut s, .Pick(i)) }
+    macsweep.state.update(mut s, .Basket)
+    assert s.sheet && s.order.len() == 40
+    s.scroll = 0.0
+    spin(mut s, s.w / 2.0, s.h / 2.0)
+    assert s.sheet_scroll == 60.0 && s.scroll == 0.0
+}

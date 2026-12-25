@@ -185,11 +185,12 @@ fn map(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
     let w = main_w(s)
     let side: f32 = if w > 760.0 { 300.0 } else { 0.0 }
     crumbs(s, mut v, w)
-    let h = s.h - macsweep.state.TOP - macsweep.state.FOOT - 46.0
+    let h = s.map_h()
     v.row("map", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 20.0 }) { mut v =>
         treemap(s, mut v, if side > 0.0 { w - side - 20.0 } else { w }, h)
         if side > 0.0 { kids(s, mut v, side, h) }
     }
+    v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass })
 }
 
 fn crumbs(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, w: f32) {
@@ -322,11 +323,14 @@ fn inside(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, id: u32, 
 
 fn kids(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, w: f32, h: f32) {
     let k = s.map_kids()
-    let fit = (h / 40.0).to_u64()
-    let first = if s.cursor >= fit { s.cursor + 1 - fit } else { 0 }
+    let tall = macsweep.state.KID
+    let first = (s.scroll / tall).to_u64()
+    let end = std.num.min(k.len(), first + (h / tall).to_u64() + 2)
     let top = if k.len() > 0 { s.tree.nodes[k[0].to_u64()].size } else { 1 }
-    v.col("kids", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-        for i in first..std.num.min(k.len(), first + fit) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * tall - s.scroll, sticky: .None, count: k.len() }
+    v.list("kids", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }, at) { mut v =>
+        for i in first..end {
             let id = k[i]
             let n = s.tree.nodes[id.to_u64()]
             let path = macsweep.rules.normalize(s.tree.path(id))
@@ -405,7 +409,6 @@ fn list(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
     let clip = v.style(ui.Style { clip_children: true })
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * macsweep.state.ROW - s.scroll, sticky: .None, count: s.rows.len() }
     v.stack("rows", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
-        v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass })
         v.list("l", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }, at) { mut v =>
             for i in first..end { row(s, mut v, i, w) }
         }
@@ -417,6 +420,8 @@ fn list(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
             v.col("thumb", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: w - 3.0, top: (h - t) * s.scroll / (whole - h), right: 0.0, bottom: 0.0 } }) { mut v => v.rect("t", ui.Box { w: .Fixed(3.0), h: .Fixed(t), style: thumb }) }
         }
     }
+    // Belongs to the box that just closed: inside it, on_input is silently ignored.
+    v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass })
 }
 
 fn row(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>, i: u64, full: f32) {
@@ -519,9 +524,10 @@ fn sheet(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
                 else { "everything moves to the Trash. you can put it back until you empty it." }
             wrap(mut v, "w", say, iw, if forever > 0 { macsweep.theme.warm() } else { macsweep.theme.soft() })
             if lost > 0 { wrap(mut v, "lost", "careful: this takes every copy of ${lost} duplicated ${if lost == 1 { "file" } else { "files" }}.", iw, macsweep.theme.warm()) }
-            let most: u64 = std.num.min(10, ((s.h - 330.0) / 26.0).to_u64())
+            let most = s.sheet_fit()
+            let from = std.num.min((s.sheet_scroll / macsweep.state.ITEM + 0.5).to_u64(), s.order.len() - most)
             v.col("items", ui.Box { w: .Fixed(iw) }) { mut v =>
-                for i in 0..std.num.min(most, s.order.len()) {
+                for i in from..from + most {
                     let p = s.order[i]
                     v.row_ix(i, ui.Box { w: .Fixed(iw), h: .Fixed(26.0), align: .Center, gap: 10.0 }) { mut v =>
                         macsweep.theme.link(mut v, "x", "×", .Drop(p.clone()))
@@ -530,7 +536,8 @@ fn sheet(s: macsweep.state.State, mut v: ui.View<macsweep.state.Msg>) {
                     }
                 }
             }
-            if s.order.len() > most { macsweep.theme.say(mut v, "more", "and ${macsweep.text.count(s.order.len() - most)} more", 13.0, macsweep.theme.MONO, macsweep.theme.faint()) }
+            v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.WheelSheet(dy)), _ => .Pass })
+            if s.order.len() > most { macsweep.theme.say(mut v, "more", "${from + 1} to ${from + most} of ${macsweep.text.count(s.order.len())}, scroll for the rest", 13.0, macsweep.theme.MONO, macsweep.theme.faint()) }
             v.row("b", ui.Box { w: .Fixed(iw), gap: 10.0, justify: .End }) { mut v =>
                 macsweep.theme.quiet(mut v, "no", "Keep it all", .Close)
                 macsweep.theme.press(mut v, "yes", if forever == s.order.len() { "Delete for good  ⌘↵" } else { "Sweep  ⌘↵" }, .Sweep)
